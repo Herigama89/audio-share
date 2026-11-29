@@ -148,7 +148,10 @@ float VuMeter::angleFor (float gr)
 void VuMeter::tick()
 {
     // VU-style ballistics (about 300 ms to settle)
-    shown += (target - shown) * 0.28f;
+    const float k = target < shown ? 0.35f : 0.12f;   // fast to deeper GR, slow recovery
+    const float before = shown;
+    shown += (target - shown) * k;
+    if (std::abs (shown - before) < 0.002f) return;    // nothing moved: no redraw
     repaint();
 }
 
@@ -213,6 +216,16 @@ public:
     void update()
     {
         auto& p = ed.proc;
+        for (int b = 0; b < MultiMasterCompProcessor::kMaxBands; ++b)
+        {
+            const float g = p.bandGrDb[b].load();
+            grS[(size_t) b] += (g - grS[(size_t) b]) * (g < grS[(size_t) b] ? 0.5f : 0.12f);
+        }
+        for (int c = 0; c < 2; ++c)
+        {
+            const float v = c == 0 ? p.peakL.load() : p.peakR.load();
+            lvS[(size_t) c] = v > lvS[(size_t) c] ? v : lvS[(size_t) c] - 1.2f;   // peak meter: instant up, ~36 dB/s fall
+        }
         int s1, n1, s2, n2;
         const int avail = p.specFifo.getNumReady();
         p.specFifo.prepareToRead (avail, s1, n1, s2, n2);
@@ -314,7 +327,7 @@ public:
             auto e = edges(); Path grp;
             for (int b = 0; b < p.getNumBands(); ++b)
             {
-                const float y = top + 30.0f - p.bandGrDb[b].load() * 2.5f;
+                const float y = top + 30.0f - grS[(size_t) b] * 2.5f;
                 if (b == 0) grp.startNewSubPath (xForHz (e[0]), y); else grp.lineTo (xForHz (e[(size_t) b]), y);
                 grp.lineTo (xForHz (e[(size_t) b + 1]), y);
             }
@@ -322,7 +335,7 @@ public:
             auto lv = [] (float db) { return jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f); };
             for (int c = 0; c < 2; ++c)
             {
-                const float x = c == 0 ? r.getX() + 2 : r.getRight() - 10, v = lv (c == 0 ? p.peakL.load() : p.peakR.load());
+                const float x = c == 0 ? r.getX() + 2 : r.getRight() - 10, v = lv (lvS[(size_t) c]);
                 g.setColour (Colour (0xff0f1a1d)); g.fillRect (x, top, 8.0f, bot - top);
                 g.setColour (Theme::cyan); g.fillRect (x, bot - (bot - top) * v, 8.0f, (bot - top) * v);
             }
@@ -344,7 +357,7 @@ public:
             g.setColour (b == sel ? col.withAlpha (0.13f) : (dim ? Colours::black.withAlpha (0.4f) : col.withAlpha (0.05f)));
             g.fillRect (x0, r.getY(), x1 - x0, bot - r.getY());
             g.setColour (col); g.fillRect (x0, r.getY(), x1 - x0, 2.0f);
-            const float gr = p.bandGrDb[b].load();
+            const float gr = std::round (grS[(size_t) b] * 2.0f) * 0.5f;   // steady readout (0.5 dB steps)
             g.setFont (Theme::sans (11.0f, true)); g.drawText ("B" + String (b + 1), Rectangle<float> (x0 + 5, r.getY() + 3, 24, 12), Justification::left);
             g.setColour (Theme::textDim); g.setFont (Theme::mono (9.0f));
             g.drawText (String (juce::CharPointer_UTF8 ("\xe2\x88\x92")) + String (-gr, 1), Rectangle<float> (x0 + 26, r.getY() + 3, 40, 12), Justification::left);
@@ -391,7 +404,7 @@ public:
         {
             auto m = Rectangle<float> (meters.getX() + c * 12.0f, meters.getY(), 7.0f, meters.getHeight());
             g.setColour (Colour (0xff12171a)); g.fillRect (m);
-            const float v = lv (c == 0 ? p.peakL.load() : p.peakR.load());
+            const float v = lv (lvS[(size_t) c]);
             g.setGradientFill (mg); g.fillRect (m.withTop (m.getBottom() - m.getHeight() * v));
         }
         auto gon = Rectangle<float> (meters.getX() + 26, meters.getY(), 68, 68);
@@ -491,6 +504,8 @@ private:
     dsp::FFT fft; dsp::WindowingFunction<float> window;
     std::vector<float> fifo, fftData, curve, gL, gR; int fifoPos = 0, gPos = 0;
     std::array<float, kBars> bars {}, peaks {};
+    std::array<float, MultiMasterCompProcessor::kMaxBands> grS {};
+    std::array<float, 2> lvS { -100.0f, -100.0f };
     Drag drag = Drag::none; int dragIndex = 0; float dragStartY = 0; bool linked = false;
     std::vector<float> dragStartVals; StringArray gestures;
 };
@@ -740,7 +755,20 @@ void MultiMasterCompEditor::timerCallback()
     vu.setGr (bandSrc ? proc.bandGrDb[sel].load() : proc.masterGrDb.load(), bandSrc ? "BAND " + String (sel + 1) : "MASTER BUS");
     vu.tick();
     display->update();
-    canvas.repaint();
+
+    // GR light: on above 1 dB of reduction, off below 0.3 dB, fading between
+    const float gr = -proc.masterGrDb.load();
+    if (gr > 1.0f) ledTarget = 1.0f; else if (gr < 0.3f) ledTarget = 0.0f;
+    const float newLed = ledLevel + (ledTarget - ledLevel) * 0.25f;
+    if (std::abs (newLed - ledLevel) > 0.005f) { ledLevel = newLed; canvas.repaint (405, 212, 40, 24); }
+
+    // knob readouts and band header: redraw only when their text changes
+    String sig;
+    for (auto* k : { &mThresh, &mRatio, &mAttack, &mRelease, &mMakeup }) sig << k->formatValue() << "|";
+    for (auto& k : bk) sig << k.formatValue() << "|";
+    sig << proc.selectedBand.load() << "|" << n;
+    for (int i = 0; i < n - 1; ++i) sig << "|" << roundToInt (proc.getCrossoverHz (i));
+    if (sig != lastReadouts) { lastReadouts = sig; canvas.repaint(); }
 }
 
 // ============================================================================ canvas painting
@@ -767,9 +795,9 @@ void MultiMasterCompEditor::Canvas::paint (Graphics& g)
     g.drawText ("2", Rectangle<float> (249, 179 + 40, 20, 12), Justification::centred);
     g.drawText ("4", Rectangle<float> (299, 160 + 40, 20, 12), Justification::centred);
     g.drawText ("10", Rectangle<float> (350, 179 + 40, 24, 12), Justification::centred);
-    const bool led = e.proc.masterGrDb.load() < -0.5f;
-    g.setColour (led ? Colour (0xffffb347) : Colour (0xff3a2a18)); g.fillRoundedRectangle (417, 180 + 40, 15, 6, 2);
-    if (led) { g.setColour (Colour (0x55ffb347)); g.fillRoundedRectangle (413, 176 + 40, 23, 14, 5); }
+    const float led = e.ledLevel;   // 0..1, faded in the timer
+    g.setColour (Colour (0xff3a2a18).interpolatedWith (Colour (0xffffb347), led)); g.fillRoundedRectangle (417, 180 + 40, 15, 6, 2);
+    if (led > 0.02f) { g.setColour (Colour (0xffffb347).withAlpha (0.33f * led)); g.fillRoundedRectangle (413, 176 + 40, 23, 14, 5); }
     g.drawImage (e.imgLogo, Rectangle<float> (530, 273 + 40, 180, 11));
     g.drawImage (e.imgEmblem, Rectangle<float> (60, 191 + 40, 88, 40), RectanglePlacement::centred);   // MC emblem left of Threshold
 

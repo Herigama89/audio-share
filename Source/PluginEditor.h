@@ -100,6 +100,8 @@ private:
     std::unique_ptr<ui::BandDisplay> display;
     int boundBand = -1, lastNumBands = -1, prevReleaseChoice = 3;
     bool sizeReady = false;
+    float ledLevel = 0.0f, ledTarget = 0.0f;
+    juce::String lastReadouts;
     void updateZoomBox();
 
     friend struct Canvas;
