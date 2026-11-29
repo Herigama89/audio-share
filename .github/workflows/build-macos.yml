@@ -49,24 +49,38 @@ jobs:
           auval -v aufx Mmcp Atch | tee auval.txt
           tail -5 auval.txt
 
-      - name: Package
+      - name: Build installer (.pkg)
         run: |
-          cd out
-          cat > INSTALL.txt <<'TXT'
-          Multi Master Comp
-          1. Copy "Multi Master Comp.component" to ~/Library/Audio/Plug-Ins/Components/  (Logic)
-             Copy "Multi Master Comp.vst3"      to ~/Library/Audio/Plug-Ins/VST3/
-          2. Because this build is not notarized, run once in Terminal:
-             xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Multi Master Comp.component"
-             xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"Multi Master Comp.vst3"
-          3. Restart Logic. Find it under Audio Units > Audio Tech > Multi Master Comp.
-          TXT
-          ditto -c -k --sequesterRsrc --keepParent . ../MultiMasterComp-macOS.zip
+          VER=1.0.${{ github.run_number }}
+          mkdir -p pkg/au pkg/vst3 pkg/scripts
+          cp -R "out/Multi Master Comp.component" pkg/au/
+          cp -R "out/Multi Master Comp.vst3" pkg/vst3/
+          printf '#!/bin/sh\n# refresh the Audio Unit cache so Logic sees the plugin right away\nkillall -9 AudioComponentRegistrar 2>/dev/null || true\nexit 0\n' > pkg/scripts/postinstall
+          chmod +x pkg/scripts/postinstall
+          pkgbuild --root pkg/au --identifier com.audiotech.multimastercomp.au --version "$VER" \
+                   --install-location "/Library/Audio/Plug-Ins/Components" --scripts pkg/scripts au.pkg
+          pkgbuild --root pkg/vst3 --identifier com.audiotech.multimastercomp.vst3 --version "$VER" \
+                   --install-location "/Library/Audio/Plug-Ins/VST3" vst3.pkg
+          cat > dist.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <installer-gui-script minSpecVersion="2">
+            <title>Multi Master Comp $VER</title>
+            <options customize="allow" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+            <choices-outline><line choice="au"/><line choice="vst3"/></choices-outline>
+            <choice id="au" title="Audio Unit (Logic Pro)"><pkg-ref id="com.audiotech.multimastercomp.au"/></choice>
+            <choice id="vst3" title="VST3"><pkg-ref id="com.audiotech.multimastercomp.vst3"/></choice>
+            <pkg-ref id="com.audiotech.multimastercomp.au">au.pkg</pkg-ref>
+            <pkg-ref id="com.audiotech.multimastercomp.vst3">vst3.pkg</pkg-ref>
+          </installer-gui-script>
+          XML
+          mkdir -p installer
+          productbuild --distribution dist.xml --package-path . "installer/Multi Master Comp $VER.pkg"
+          ls -la installer
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MultiMasterComp-macOS
-          path: MultiMasterComp-macOS.zip
+          name: MultiMasterComp-Installer
+          path: installer/*.pkg
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
