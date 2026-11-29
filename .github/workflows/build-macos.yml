@@ -1,0 +1,77 @@
+name: Build Multi Master Comp (macOS)
+
+on:
+  push:
+    branches: [ multi-master-comp ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure (downloads JUCE 8.0.4)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build AU + VST3 + Standalone
+        run: cmake --build build --target MultiMasterComp_AU MultiMasterComp_VST3 MultiMasterComp_Standalone
+
+      - name: DSP tests (crossover flatness, loudness/true peak)
+        run: |
+          cmake --build build --target mmc_test_xover mmc_test_meters
+          ./build/mmc_test_xover
+          ./build/mmc_test_meters
+
+      - name: Collect and sign plugins
+        run: |
+          mkdir -p out
+          AU=$(find build -name "Multi Master Comp.component" -type d | head -1)
+          VST3=$(find build -name "Multi Master Comp.vst3" -type d | head -1)
+          APP=$(find build -name "Multi Master Comp.app" -type d | head -1)
+          echo "AU=$AU"; echo "VST3=$VST3"; echo "APP=$APP"
+          cp -R "$AU" "$VST3" out/
+          [ -n "$APP" ] && cp -R "$APP" out/ || true
+          for b in out/*; do codesign --force --deep --sign - "$b"; done
+          ls -la out
+
+      - name: Validate Audio Unit (auval)
+        continue-on-error: true
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "out/Multi Master Comp.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aufx Mmcp Atch | tee auval.txt
+          tail -5 auval.txt
+
+      - name: Package
+        run: |
+          cd out
+          cat > INSTALL.txt <<'TXT'
+          Multi Master Comp
+          1. Copy "Multi Master Comp.component" to ~/Library/Audio/Plug-Ins/Components/  (Logic)
+             Copy "Multi Master Comp.vst3"      to ~/Library/Audio/Plug-Ins/VST3/
+          2. Because this build is not notarized, run once in Terminal:
+             xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Multi Master Comp.component"
+             xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"Multi Master Comp.vst3"
+          3. Restart Logic. Find it under Audio Units > Audio Tech > Multi Master Comp.
+          TXT
+          ditto -c -k --sequesterRsrc --keepParent . ../MultiMasterComp-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiMasterComp-macOS
+          path: MultiMasterComp-macOS.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: auval-report
+          path: auval.txt
+          if-no-files-found: ignore
