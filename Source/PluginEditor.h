@@ -25,7 +25,7 @@ namespace ui
         juce::Colour core = Theme::cyanCore, glow = Theme::cyan;
         std::vector<float> stepAngles;           // degrees for stepped (choice) knobs, optional
         std::function<juce::String (double)> formatter;
-        juce::String formatValue() const { return formatter ? formatter (getValue()) : getTextFromValue (getValue()); }
+        juce::String formatValue() { return formatter ? formatter (getValue()) : getTextFromValue (getValue()); }
         void paint (juce::Graphics&) override;
     };
 
