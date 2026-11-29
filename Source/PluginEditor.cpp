@@ -501,6 +501,9 @@ static Image loadImg (const char* data, int size) { return ImageCache::getFromMe
 
 MultiMasterCompEditor::MultiMasterCompEditor (MultiMasterCompProcessor& p) : AudioProcessorEditor (&p), proc (p)
 {
+    // Read the remembered window size FIRST: setting up children and resize limits below
+    // triggers resized(), which must not overwrite it (that was what reset the size).
+    const auto saved = proc.getSavedEditorSize();
     imgTop    = loadImg (BinaryData::top_master_png, BinaryData::top_master_pngSize);
     imgRailL  = loadImg (BinaryData::railL_tight_png, BinaryData::railL_tight_pngSize);
     imgRailR  = loadImg (BinaryData::railR_tight_png, BinaryData::railR_tight_pngSize);
@@ -518,6 +521,17 @@ MultiMasterCompEditor::MultiMasterCompEditor (MultiMasterCompProcessor& p) : Aud
     presetBox.setSelectedItemIndex (proc.currentPreset, dontSendNotification);
     presetBox.onChange = [this] { proc.loadPreset (presetBox.getSelectedItemIndex()); };
     canvas.addAndMakeVisible (presetBox); presetBox.setBounds (850, 7, 200, 26);
+    {
+        const int zooms[] = { 75, 100, 125, 150, 175, 200 };
+        for (int i = 0; i < 6; ++i) zoomBox.addItem (String (zooms[i]) + "%", zooms[i]);
+        zoomBox.setTooltip ("Window size");
+        zoomBox.onChange = [this]
+        {
+            const int z = zoomBox.getSelectedId();
+            if (z > 0) setSize (roundToInt (MultiMasterCompProcessor::kDesignW * z / 100.0), roundToInt (MultiMasterCompProcessor::kDesignH * z / 100.0));
+        };
+        canvas.addAndMakeVisible (zoomBox); zoomBox.setBounds (770, 7, 74, 26);
+    }
     for (auto* b : { &btnA, &btnB })
     {
         canvas.addAndMakeVisible (*b); b->setClickingTogglesState (false);
@@ -650,11 +664,14 @@ MultiMasterCompEditor::MultiMasterCompEditor (MultiMasterCompProcessor& p) : Aud
     rebindBandKnobs();
 
     // ---------------- resizable, remembers its size ----------------
+    sizeReady = false;
     setResizable (true, true);
     setResizeLimits (620, 320, 2480, 1280);
     if (auto* c = getConstrainer()) c->setFixedAspectRatio ((double) MultiMasterCompProcessor::kDesignW / MultiMasterCompProcessor::kDesignH);
-    const auto saved = proc.getSavedEditorSize();
     setSize (jlimit (620, 2480, saved.x), jlimit (320, 1280, saved.y));
+    sizeReady = true;
+    proc.setSavedEditorSize (getWidth(), getHeight());
+    updateZoomBox();
     startTimerHz (30);
 }
 
@@ -664,7 +681,19 @@ void MultiMasterCompEditor::resized()
 {
     const float s = (float) getWidth() / (float) MultiMasterCompProcessor::kDesignW;
     canvas.setTransform (AffineTransform::scale (s));
-    proc.setSavedEditorSize (getWidth(), getHeight());
+    if (sizeReady)
+    {
+        proc.setSavedEditorSize (getWidth(), getHeight());
+        updateZoomBox();
+    }
+}
+
+void MultiMasterCompEditor::updateZoomBox()
+{
+    const int pct = roundToInt (100.0 * getWidth() / MultiMasterCompProcessor::kDesignW);
+    bool exact = false;
+    for (int z : { 75, 100, 125, 150, 175, 200 }) if (std::abs (pct - z) <= 1) { zoomBox.setSelectedId (z, dontSendNotification); exact = true; }
+    if (! exact) zoomBox.setText (String (pct) + "%", dontSendNotification);
 }
 
 void MultiMasterCompEditor::selectBand (int b)

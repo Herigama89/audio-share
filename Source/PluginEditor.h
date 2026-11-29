@@ -81,7 +81,7 @@ private:
     juce::Image imgTop, imgRailL, imgRailR, imgBottom, imgKnobC, imgKnobA, imgLogo, imgEmblem;
 
     // plugin bar
-    juce::ComboBox presetBox;
+    juce::ComboBox presetBox, zoomBox;
     juce::TextButton btnA { "A" }, btnB { "B" }, btnPower { "POWER" };
 
     // master (top unit)
@@ -99,6 +99,8 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> soloAtt, bandBypAtt;
     std::unique_ptr<ui::BandDisplay> display;
     int boundBand = -1, lastNumBands = -1, prevReleaseChoice = 3;
+    bool sizeReady = false;
+    void updateZoomBox();
 
     friend struct Canvas;
     friend class ui::BandDisplay;
