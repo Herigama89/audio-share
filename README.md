@@ -41,6 +41,25 @@ Open **Share DAW audio** in the app. The help section there explains the setup f
 
 Wear headphones so your mic doesn't pick up the music.
 
+## Sharing through your interface's loopback (PreSonus, SSL…)
+
+If your DAW plays through an audio interface with a loopback feature — handy for Pro Tools on Windows, which uses ASIO:
+
+1. Make sure loopback is on in the interface's software (PreSonus Universal Control, SSL 360°).
+2. Press play in your DAW, open **Share DAW audio** and click **Find my DAW sound**. It listens to every input and picks the right device and channels (often 3–4).
+3. Click **Start sharing**. The box under the meters shows whether each friend is actually hearing it.
+4. Loopback also records what Audio Share plays, so friends would hear themselves. In **Settings**, set **Play friends' audio through** to an output your loopback doesn't record.
+
+Both people can share at the same time, so you hear their DAW and they hear yours.
+
+## Recording
+
+Click **Record**, pick a screen (or just your webcam), choose the webcam corner and size and which sounds to include, then **Start recording**. Click the button again to stop. Videos are saved in your **Movies** (Mac) or **Videos** (Windows) folder under *Audio Share Recordings*; a **Show file** link appears in the chat.
+
+## Cancelling a file
+
+Every file in the chat has a **Cancel** button while it's sending or arriving — the sender can stop it for everyone, and a receiver can stop just their own copy.
+
 ## Remote control setup (only for the person being controlled)
 
 - **Mac:** the first time, macOS asks you to allow Audio Share under **System Settings → Privacy & Security → Accessibility**, and also **Screen & System Audio Recording** for sharing. Turn both on, then quit and reopen the app.

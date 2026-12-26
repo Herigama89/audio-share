@@ -39,7 +39,7 @@ const S = {
 };
 
 function loadSettings() {
-  const d = { micId: '', camId: '', voiceCleanup: true, dawSource: '', dawMonitor: false, turnUrl: '', turnUser: '', turnPass: '' };
+  const d = { micId: '', camId: '', outId: '', voiceCleanup: true, dawSource: '', dawPair: 0, dawMonitor: false, turnUrl: '', turnUser: '', turnPass: '' };
   try { return Object.assign(d, JSON.parse(localStorage.getItem('as-settings') || '{}')); } catch (_) { return d; }
 }
 function saveSettings() {
@@ -55,6 +55,14 @@ function toast(text, kind) {
   setTimeout(() => el.remove(), kind === 'error' ? 6000 : 3500);
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+// Stops waiting on something that never answers (e.g. screen capture the system blocked).
+function withTimeout(promise, ms, what) {
+  let t;
+  return Promise.race([
+    promise.finally(() => clearTimeout(t)),
+    new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what + ' didn’t start')), ms); }),
+  ]);
+}
 function randomId(n = 10) {
   const a = new Uint8Array(n); crypto.getRandomValues(a);
   return Array.from(a, b => (b % 36).toString(36)).join('');
@@ -196,6 +204,8 @@ async function startRoom(rawCode) {
 
 function openPeer(id) {
   const opts = { debug: 1, config: { iceServers: iceServers() } };
+  // Optional custom connection server (used by the automatic tests).
+  if (S.settings.peerServer && S.settings.peerServer.host) Object.assign(opts, S.settings.peerServer);
   const peer = id ? new Peer(id, opts) : new Peer(randomId(14), opts);
   S.peer = peer;
 
@@ -298,6 +308,7 @@ function stopLocalStreams() {
 
 async function leaveRoom() {
   S.leaving = true;
+  if (recording) await stopRecording();
   try { broadcast({ t: 'bye' }); } catch (_) {}
   if (S.control.grantedTo) await revokeControl(false);
   S.control.controlling = null;
@@ -353,7 +364,8 @@ function attachConn(conn) {
   } else {
     p.conn = conn;
   }
-  if (conn.metadata && conn.metadata.name && !p.name) p.name = conn.metadata.name;
+  // Only an incoming connection's metadata carries the other person's name (ours carries our own).
+  if (!conn._outgoing && conn.metadata && conn.metadata.name && !p.name) p.name = String(conn.metadata.name).slice(0, 30);
 
   // Room owner tells the newcomer who else is here (done after their 'hello').
   if (!S.isHost && id === S.hostId) enterRoom();
@@ -440,6 +452,8 @@ function handleData(p, msg) {
     case 'ctl':
       if (S.control.grantedTo === p.id && desktop) desktop.controlEvent(msg.ev);
       break;
+    case 'daw-heard': onDawHeard(p, msg); break;
+    case 'file-reject': onFileReject(p, msg); break;
     case 'bye':
       removePeer(p.id);
       break;
@@ -468,6 +482,7 @@ function removePeer(id, silent) {
   for (const t of Object.values(p.tiles)) t.remove();
   for (const [fid, f] of S.files) if (f.from === id) { failIncoming(fid, 'Stopped — ' + (p.name || 'sender') + ' left.'); }
   stopSpeakingMonitor(id);
+  stopDawListenReport(id);
   if (!silent && p.name && S.joined) addSystemMessage(p.name + ' left.');
   if (!silent && id === S.hostId && S.joined) addSystemMessage('The person who started the room left. You can keep talking, but new people can’t join with this code.');
   updatePeopleCount();
@@ -646,7 +661,9 @@ function attachRemote(p, kind, stream) {
   if (kind === 'cam') {
     ensurePeerTile(p);
     const v = p.tiles.cam.querySelector('video');
+    applySink(v);
     if (v.srcObject !== stream) { v.srcObject = stream; v.play().catch(() => {}); }
+    if (recording && recording.friends && stream.getAudioTracks().length) recAddStream(stream);
     stream.getVideoTracks().forEach(t => { t.onunmute = () => updatePeerTile(p); });
     updatePeerTile(p);
     if (stream.getAudioTracks().length) startSpeakingMonitor(p.id, stream, p.tiles.cam);
@@ -667,7 +684,10 @@ function attachRemote(p, kind, stream) {
     }
     p.dawAudio.srcObject = stream;
     p.dawAudio.volume = p.dawVolume;
+    applySink(p.dawAudio);
     p.dawAudio.play().catch(() => {});
+    startDawListenReport(p, stream);
+    if (recording && recording.friends) recAddStream(stream);
     updatePeerTile(p);
     addSystemMessage((p.name || 'A friend') + ' is sharing their DAW audio.');
   }
@@ -684,6 +704,7 @@ function detachRemote(p, kind) {
     delete p.tiles.screen;
     layoutStage();
   } else if (kind === 'daw' && p.dawAudio) {
+    stopDawListenReport(p.id);
     p.dawAudio.pause(); p.dawAudio.srcObject = null; p.dawAudio = null;
     updatePeerTile(p);
   }
@@ -743,6 +764,18 @@ function wireRoomUi() {
   $('dawBtn').onclick = onDawButton;
   $('screenBtn').onclick = () => (S.local.screen ? stopScreenShare() : openScreenPicker());
   $('settingsBtn').onclick = openSettings;
+  $('recBtn').onclick = onRecButton;
+  $('recStartBtn').onclick = async () => {
+    if (!recChoice) { toast('Pick what to record.', 'error'); return; }
+    closeModal('recModal');
+    const res = await startRecording({
+      mode: recChoice.mode, source: recChoice.source,
+      cam: $('recCam').checked, corner: $('recCorner').value, size: $('recSize').value,
+      mic: $('recMic').checked, daw: $('recDaw').checked, friends: $('recFriends').checked,
+    });
+    if (res.ok) toast('Recording… click Stop when you’re done.');
+    else toast('Couldn’t start recording: ' + res.error, 'error');
+  };
   $('leaveBtn').onclick = async () => {
     if (await confirmBox('Leave the room?', 'You can rejoin with the same code while others are still in it.', 'Leave')) leaveRoom();
   };
@@ -789,6 +822,7 @@ function wireRoomUi() {
   // DAW modal
   $('dawStartBtn').onclick = () => startDawShare();
   $('dawRefreshBtn').onclick = () => openDawModal();
+  $('dawFindBtn').onclick = () => findDawSound();
   $('dawStopBtn').onclick = () => { stopDawShare(); };
   $('dawMonitor').onchange = () => {
     S.settings.dawMonitor = $('dawMonitor').checked; saveSettings();
@@ -798,6 +832,7 @@ function wireRoomUi() {
     const v = $('dawSource').value;
     const isDevice = v !== LOOPBACK_ID && !v.startsWith(APP_PREFIX);
     $('dawMonitorRow').classList.toggle('hidden', !isDevice);
+    $('dawPairRow').classList.toggle('hidden', !isDevice);
   };
 
   // Settings
@@ -884,6 +919,7 @@ async function fillDeviceSelect(select, kind, currentId, extra) {
 async function openSettings() {
   await fillDeviceSelect($('micSelect'), 'audioinput', S.settings.micId);
   await fillDeviceSelect($('camSelect'), 'videoinput', S.settings.camId);
+  await fillDeviceSelect($('outSelect'), 'audiooutput', S.settings.outId);
   $('voiceCleanup').checked = S.settings.voiceCleanup;
   $('turnUrl').value = S.settings.turnUrl;
   $('turnUser').value = S.settings.turnUser;
@@ -895,6 +931,8 @@ async function saveSettingsFromUi() {
   const before = { ...S.settings };
   S.settings.micId = $('micSelect').value;
   S.settings.camId = $('camSelect').value;
+  S.settings.outId = $('outSelect').value;
+  applySinkAll();
   S.settings.voiceCleanup = $('voiceCleanup').checked;
   S.settings.turnUrl = $('turnUrl').value.trim();
   S.settings.turnUser = $('turnUser').value.trim();
@@ -987,17 +1025,20 @@ function renderSources(container, list, emptyText) {
 async function startScreenShare(source) {
   try {
     await desktop.prepareShare({ mode: 'screen', sourceId: source.id });
-    const stream = await navigator.mediaDevices.getDisplayMedia({
+    let stream = null;
+    const pending = navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: 30, max: 30 }, width: { max: 1920 }, height: { max: 1080 } },
       audio: false,
     });
+    pending.then(st => { if (!stream) st.getTracks().forEach(t => t.stop()); }).catch(() => {});
+    stream = await withTimeout(pending, 10000, 'screen sharing');
     const track = stream.getVideoTracks()[0];
     if (!track) throw new Error('no video');
     try { track.contentHint = 'detail'; } catch (_) {}
     track.onended = () => stopScreenShare();
     if (S.local.screen) stopSharing('screen');
     S.local.screen = stream;
-    S.local.screenInfo = { type: source.type, controllable: source.type === 'screen' && !!desktop, displayId: source.displayId };
+    S.local.screenInfo = { type: source.type, controllable: source.type === 'screen' && !!desktop, displayId: source.displayId, sourceId: source.id };
 
     let t = document.querySelector('.tile[data-key="me:screen"]');
     if (!t) {
@@ -1265,6 +1306,10 @@ async function openDawModal(noDawFound) {
   const preferred = S.local.daw ? S.local.dawChoice : (pickDawApp() ? APP_PREFIX + pickDawApp().id : S.settings.dawSource);
   if (preferred && [...select.options].some(o => o.value === preferred)) select.value = preferred;
   else if (dawApps.length) select.value = APP_PREFIX + dawApps[0].id;
+  else {
+    const guess = [...select.options].find(o => LOOPBACK_NAMES.test(o.textContent));
+    if (guess) select.value = guess.value;
+  }
 
   const note = $('dawNote');
   note.textContent = '';
@@ -1274,7 +1319,10 @@ async function openDawModal(noDawFound) {
   note.classList.toggle('hidden', !note.textContent);
 
   $('dawMonitor').checked = !!S.settings.dawMonitor;
+  $('dawPair').value = String(S.settings.dawPair || 0);
+  $('dawFindStatus').textContent = 'Press play in your DAW, then click — it checks every input, including interface loopback.';
   select.onchange();
+  updateDawHeardUi();
   renderDawHelp();
   syncDawModalButtons();
   openModal('dawModal');
@@ -1296,7 +1344,10 @@ function renderDawHelp() {
   } else if (isWin()) {
     add('p', 'If your DAW isn’t in the list: it’s probably using an ASIO driver, which Windows can’t copy from. In your DAW’s audio settings, switch the driver to WASAPI (or “Windows Audio”) while you share, then click Refresh.', 'muted');
   }
-  add('p', 'Prefer an audio interface or a virtual cable? Pick it under “Audio inputs” and turn on “Let me hear it too” if you can’t hear it.', 'muted');
+  add('p', 'Using your interface’s loopback (PreSonus, SSL, Focusrite…)? Press play in your DAW and click “Find my DAW sound” — it finds the right input and channels for you. Loopback is usually on channels 3–4.', 'muted');
+  add('p', 'PreSonus: loopback is set in Universal Control. SSL 2 / 2+ MKII: turn Loopback on in SSL 360°. Pro Tools on Windows uses ASIO, so loopback is the way to share it.', 'muted');
+  add('p', 'Important with loopback: it records everything your computer plays — including your friends coming out of Audio Share — so they’d hear themselves back. In Settings, set “Play friends’ audio through” to an output your loopback doesn’t record (for example your computer’s headphone jack or AirPods), or wear headphones on a separate output.', 'muted');
+  add('p', 'Virtual cables (BlackHole, VB-CABLE) still work: pick them under “Audio inputs” and turn on “Let me hear it too” if you can’t hear it.', 'muted');
   add('p', 'Wear headphones so your mic doesn’t pick up the music.', 'muted');
 }
 
@@ -1307,7 +1358,8 @@ function sourceFromSelect() {
     return app ? { kind: 'app', app } : null;
   }
   if (v === LOOPBACK_ID) return { kind: 'loopback' };
-  return { kind: 'device', deviceId: v };
+  const opt = $('dawSource').selectedOptions[0];
+  return { kind: 'device', deviceId: v, pair: Number($('dawPair').value) || 0, label: opt ? opt.textContent : 'Audio input' };
 }
 
 // Used by the automatic self-test: plays a test tone through the same path as app capture.
@@ -1393,14 +1445,9 @@ async function startDawShare(source) {
       if (!s.getAudioTracks().length) throw new Error('no computer sound');
       stream = new MediaStream(s.getAudioTracks());
     } else {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          deviceId: source.deviceId ? { exact: source.deviceId } : undefined,
-          echoCancellation: false, noiseSuppression: false, autoGainControl: false,
-          channelCount: { ideal: 2 }, sampleRate: { ideal: 48000 }, sampleSize: { ideal: 24 },
-          latency: { ideal: 0.01 },
-        },
-      });
+      const dev = await openDeviceStream(source.deviceId, source.pair);
+      stream = dev.stream;
+      S.local.dawExtra = dev;
     }
   } catch (err) {
     console.warn('[daw]', err);
@@ -1412,20 +1459,31 @@ async function startDawShare(source) {
   const track = stream.getAudioTracks()[0];
   try { track.contentHint = 'music'; } catch (_) {}
 
-  S.settings.dawSource = choice; saveSettings();
+  S.settings.dawSource = choice;
+  if (source.kind === 'device') S.settings.dawPair = source.pair || 0;
+  saveSettings();
   S.local.dawRaw = stream;
   S.local.daw = stream;
   S.local.dawChoice = choice;
-  S.local.dawLabel = source.kind === 'app' ? source.app.name : 'DAW audio';
+  S.local.dawLabel = source.kind === 'app' ? source.app.name
+    : source.kind === 'device' ? (source.label || 'audio input') + ((source.pair || 0) > 0 ? ' ch ' + (source.pair * 2 + 1) + '–' + (source.pair * 2 + 2) : '')
+    : 'computer sound';
   track.onended = () => { if (S.local.daw === stream) { stopDawShare(); toast('DAW audio stopped — the audio source went away.', 'error'); } };
 
   $('dawChannels').textContent = source.kind === 'app'
     ? 'Stereo · ' + Math.round((appCapture ? appCapture.ctx.sampleRate : 48000) / 1000 * 10) / 10 + ' kHz · up to 510 kbps · ' + source.app.name
-    : ((track.getSettings().channelCount || 2) >= 2 ? 'Stereo' : 'Mono') + ' · 48 kHz · up to 510 kbps';
+    : 'Stereo · up to 510 kbps · ' + S.local.dawLabel;
   startDawMeter(stream);
+  watchDawSilence(source.kind);
+  $('dawNote').classList.add('hidden');
+  clearInterval(dawHeardTimer);
+  dawHeardTimer = setInterval(updateDawHeardUi, 1000);
+  updateDawHeardUi();
   if (S.settings.dawMonitor && source.kind === 'device') startDawMonitor();
+  for (const p of S.peers.values()) delete p.dawHeard;
 
   for (const p of S.peers.values()) callPeer(p, 'daw');
+  if (recording && recording.dawWanted) recAddStream(stream);
   updateButtons(); ensureLocalTile(); syncDawModalButtons();
   toast(source.kind === 'app' ? 'Sharing ' + source.app.name + ' with everyone.' : 'Your DAW audio is live.');
   return true;
@@ -1435,11 +1493,19 @@ function stopDawShare(switching) {
   if (!S.local.daw) return;
   stopSharing('daw');
   stopAppCaptureStream();
+  if (S.local.dawExtra) {
+    const x = S.local.dawExtra; S.local.dawExtra = null;
+    x.raw.getTracks().forEach(t => t.stop());
+    if (x.ctx) x.ctx.close().catch(() => {});
+  }
+  clearTimeout(dawSilenceTimer);
+  clearInterval(dawHeardTimer);
   S.local.dawRaw = null;
   S.local.dawChoice = '';
   stopDawMonitor();
   if (!switching) {
     stopDawMeter();
+    updateDawHeardUi();
     $('dawChannels').textContent = '';
     updateButtons(); ensureLocalTile(); syncDawModalButtons();
   }
@@ -1470,14 +1536,17 @@ function startDawMeter(stream) {
     const buf = new Float32Array(1024);
     const level = (an) => { an.getFloatTimeDomainData(buf); let pk = 0; for (const v of buf) pk = Math.max(pk, Math.abs(v)); return pk; };
     const db = (v) => Math.max(0, Math.min(100, ((20 * Math.log10(v + 1e-6)) + 60) / 60 * 100));
-    let raf = 0;
+    const m = { ctx, maxPeak: 0, stop: () => clearInterval(timer) };
     const tick = () => {
-      $('dawMeterL').style.width = db(level(aL)) + '%';
-      $('dawMeterR').style.width = db(level(aR)) + '%';
-      raf = requestAnimationFrame(tick);
+      const l = level(aL), r = level(aR);
+      m.maxPeak = Math.max(m.maxPeak, l, r);
+      $('dawMeterL').style.width = db(l) + '%';
+      $('dawMeterR').style.width = db(r) + '%';
     };
-    tick();
-    dawMeter = { ctx, stop: () => cancelAnimationFrame(raf) };
+    // setInterval keeps measuring even when the window is in the background.
+    const timer = setInterval(tick, 50);
+    ctx.resume().catch(() => {});
+    dawMeter = m;
   } catch (_) { /* meter is optional */ }
 }
 function stopDawMeter() {
@@ -1485,6 +1554,449 @@ function stopDawMeter() {
   dawMeter.stop(); dawMeter.ctx.close().catch(() => {});
   dawMeter = null;
   $('dawMeterL').style.width = '0'; $('dawMeterR').style.width = '0';
+}
+
+// ---------------------------------------------------------------- DAW audio: interfaces & loopback
+// Audio interfaces (PreSonus, SSL, Focusrite…) often put their "loopback" on
+// inputs 3–4 instead of 1–2, so we open the device with all its channels and
+// pick the pair the user wants.
+const LOOPBACK_NAMES = /loopback|blackhole|vb-?audio|cable output|voicemeeter|soundflower|presonus|studio ?(24|26|68|1810|1824)|ssl ?\d|revelator|quantum|universal control/i;
+
+async function openDeviceRaw(deviceId) {
+  return navigator.mediaDevices.getUserMedia({
+    audio: {
+      deviceId: deviceId ? { exact: deviceId } : undefined,
+      echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+      channelCount: { ideal: 8 }, sampleRate: { ideal: 48000 }, sampleSize: { ideal: 24 },
+      latency: { ideal: 0.01 },
+    },
+  });
+}
+
+function rawChannelCount(raw) {
+  const t = raw.getAudioTracks()[0];
+  return (t && t.getSettings().channelCount) || 2;
+}
+
+// Returns { stream, raw, ctx, channels }. stream is stereo, from channels pair*2+1 and pair*2+2.
+async function openDeviceStream(deviceId, pair) {
+  const raw = await openDeviceRaw(deviceId);
+  const channels = rawChannelCount(raw);
+  pair = Number(pair) || 0;
+  if (pair * 2 >= channels) {
+    raw.getTracks().forEach(t => t.stop());
+    throw new Error('this input only has ' + channels + ' channel' + (channels === 1 ? '' : 's') + ' — pick channels 1–2');
+  }
+  if (pair === 0 && channels <= 2) return { stream: raw, raw, ctx: null, channels };
+  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  const src = ctx.createMediaStreamSource(raw);
+  const split = ctx.createChannelSplitter(Math.max(channels, 2));
+  const merge = ctx.createChannelMerger(2);
+  src.connect(split);
+  split.connect(merge, pair * 2, 0);
+  split.connect(merge, Math.min(pair * 2 + 1, channels - 1), 1);
+  const dest = ctx.createMediaStreamDestination();
+  dest.channelCount = 2;
+  merge.connect(dest);
+  await ctx.resume().catch(() => {});
+  return { stream: dest.stream, raw, ctx, channels };
+}
+
+// Listens to every audio input for a moment and finds where the music is.
+async function findDawSound() {
+  const status = $('dawFindStatus');
+  const btn = $('dawFindBtn');
+  btn.disabled = true;
+  status.textContent = 'Listening to your inputs… keep the music playing.';
+  let devices = [];
+  try { devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId !== 'communications'); } catch (_) {}
+  const seen = new Set();
+  devices = devices.filter(d => { const k = d.groupId + '|' + d.label; if (d.deviceId === 'default' || seen.has(k)) return false; seen.add(k); return true; });
+  const results = [];
+  for (const d of devices) {
+    let raw = null, ctx = null;
+    try {
+      raw = await openDeviceRaw(d.deviceId);
+      const channels = rawChannelCount(raw);
+      ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(raw);
+      const split = ctx.createChannelSplitter(Math.max(channels, 2));
+      src.connect(split);
+      const ans = [];
+      for (let c = 0; c < channels; c++) { const a = ctx.createAnalyser(); a.fftSize = 2048; split.connect(a, c); ans.push(a); }
+      await ctx.resume().catch(() => {});
+      const peaks = new Array(channels).fill(0);
+      const buf = new Float32Array(2048);
+      for (let i = 0; i < 8; i++) {
+        await sleep(90);
+        ans.forEach((a, c) => { a.getFloatTimeDomainData(buf); for (const v of buf) peaks[c] = Math.max(peaks[c], Math.abs(v)); });
+      }
+      for (let p = 0; p * 2 < channels; p++) {
+        const level = Math.max(peaks[p * 2], peaks[p * 2 + 1] || 0);
+        results.push({ deviceId: d.deviceId, label: d.label || 'Input', pair: p, level, channels });
+      }
+    } catch (_) { /* device busy or unavailable */ }
+    finally {
+      if (raw) raw.getTracks().forEach(t => t.stop());
+      if (ctx) ctx.close().catch(() => {});
+    }
+  }
+  btn.disabled = false;
+  // Ignore the mic you talk into, unless it's the only thing with sound.
+  const micId = S.settings.micId;
+  const score = (r) => r.level * (LOOPBACK_NAMES.test(r.label) ? 2 : 1) * (r.deviceId === micId ? 0.3 : 1);
+  results.sort((a, b) => score(b) - score(a));
+  const best = results[0];
+  if (!best || best.level < 0.003) {
+    status.textContent = 'Didn’t hear any music on your inputs. Make sure the DAW is playing — and if you use interface loopback, that it’s turned on in your interface’s software (PreSonus Universal Control / SSL 360°).';
+    return null;
+  }
+  $('dawSource').value = best.deviceId;
+  $('dawSource').onchange();
+  $('dawPair').value = String(best.pair);
+  status.textContent = 'Found it: ' + best.label + ', channels ' + (best.pair * 2 + 1) + '–' + (best.pair * 2 + 2) + '. Click Start sharing.';
+  return best;
+}
+
+// ---------------------------------------------------------------- DAW audio: "is anyone hearing it?"
+// Each listener measures the music they actually receive and tells the sharer.
+const dawListenMeters = new Map();   // peer id -> { timer, src }
+function startDawListenReport(p, stream) {
+  stopDawListenReport(p.id);
+  try {
+    audioCtx = audioCtx || new AudioContext();
+    audioCtx.resume().catch(() => {});
+    const src = audioCtx.createMediaStreamSource(stream);
+    const an = audioCtx.createAnalyser(); an.fftSize = 2048;
+    src.connect(an);
+    const buf = new Float32Array(2048);
+    let peak = 0, ticks = 0;
+    const timer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      for (const v of buf) peak = Math.max(peak, Math.abs(v));
+      if (++ticks >= 5) { send(p, { t: 'daw-heard', peak: Math.round(peak * 1000) / 1000 }); peak = 0; ticks = 0; }
+    }, 200);
+    dawListenMeters.set(p.id, { timer, src });
+  } catch (_) {}
+}
+function stopDawListenReport(id) {
+  const m = dawListenMeters.get(id);
+  if (!m) return;
+  clearInterval(m.timer);
+  try { m.src.disconnect(); } catch (_) {}
+  dawListenMeters.delete(id);
+}
+
+function onDawHeard(p, msg) {
+  p.dawHeard = { peak: Number(msg.peak) || 0, at: Date.now() };
+  updateDawHeardUi();
+}
+
+let dawHeardTimer = null;
+function updateDawHeardUi() {
+  const box = $('dawHeard');
+  if (!S.local.daw) { box.classList.add('hidden'); return; }
+  const peers = [...S.peers.values()].filter(p => p.conn && p.conn.open);
+  box.textContent = '';
+  if (!peers.length) {
+    const d = document.createElement('div'); d.className = 'wait'; d.textContent = 'Nobody else is in the room yet.';
+    box.appendChild(d);
+  }
+  for (const p of peers) {
+    const d = document.createElement('div');
+    const h = p.dawHeard;
+    if (!h || Date.now() - h.at > 4000) { d.className = 'wait'; d.textContent = '… ' + p.name + ': connecting to your music'; }
+    else if (h.peak > 0.002) { d.className = 'ok'; d.textContent = '✓ ' + p.name + ' is hearing your music'; }
+    else { d.className = 'bad'; d.textContent = '✕ ' + p.name + ' is getting silence — check the level meter above'; }
+    box.appendChild(d);
+  }
+  box.classList.remove('hidden');
+}
+
+// Warn when the source we're sharing stays silent.
+let dawSilenceTimer = null;
+function watchDawSilence(sourceKind) {
+  clearTimeout(dawSilenceTimer);
+  dawSilenceTimer = setTimeout(() => {
+    if (!S.local.daw || !dawMeter || dawMeter.maxPeak > 0.002) return;
+    const note = $('dawNote');
+    let text = 'No sound is coming in from ' + (S.local.dawLabel || 'this source') + '. Press play in your DAW. ';
+    if (sourceKind === 'app' && isMac()) text += 'If it’s playing: open System Settings → Privacy & Security → Screen & System Audio Recording, remove Audio Share with the – button, add it again under “System Audio Recording Only”, then quit and reopen Audio Share. Or use “Find my DAW sound” to use your interface’s loopback instead.';
+    else if (sourceKind === 'app') text += 'If it’s playing, your DAW is probably using an ASIO driver. Use “Find my DAW sound” to use your interface’s loopback instead.';
+    else text += 'If it’s playing, try another channel pair, or click “Find my DAW sound”.';
+    note.textContent = text;
+    note.classList.remove('hidden');
+    toast('Friends can’t hear anything yet — no sound is coming from ' + (S.local.dawLabel || 'your source') + '.', 'error');
+  }, 6000);
+}
+
+// ---------------------------------------------------------------- output device for friends' audio
+function applySink(el) {
+  if (!el || typeof el.setSinkId !== 'function') return;
+  const id = S.settings.outId || '';
+  if (el.sinkId === id) return;
+  el.setSinkId(id).catch(() => {});
+}
+function applySinkAll() {
+  for (const p of S.peers.values()) {
+    if (p.dawAudio) applySink(p.dawAudio);
+    if (p.tiles.cam) applySink(p.tiles.cam.querySelector('video'));
+  }
+}
+
+// ---------------------------------------------------------------- recording (screen + webcam corner)
+// Draws the chosen screen onto a canvas with the webcam in a corner, mixes the
+// chosen sounds, and streams the video to a file on this computer.
+let recording = null;
+let recChoice = null;      // { mode: 'screen'|'camera', source }
+
+async function onRecButton() {
+  if (recording) { stopRecording(); return; }
+  await openRecModal();
+}
+
+async function openRecModal() {
+  const grid = $('recSources');
+  grid.textContent = '';
+  recChoice = null;
+  const pick = (btn, choice) => {
+    grid.querySelectorAll('.source').forEach(b => b.classList.remove('selected'));
+    btn.classList.add('selected');
+    recChoice = choice;
+  };
+  const camBtn = document.createElement('button');
+  camBtn.className = 'source';
+  const camBox = document.createElement('div'); camBox.className = 'noimg';
+  const camLabel = document.createElement('span'); camLabel.textContent = 'Just my webcam';
+  camBtn.append(camBox, camLabel);
+  camBtn.onclick = () => pick(camBtn, { mode: 'camera' });
+  grid.appendChild(camBtn);
+
+  let sources = [];
+  try { sources = desktop ? await desktop.getSources() : []; } catch (_) {}
+  const screens = sources.filter(s => s.type === 'screen');
+  const windows = sources.filter(s => s.type === 'window');
+  let first = null;
+  for (const s of [...screens, ...windows]) {
+    const b = document.createElement('button');
+    b.className = 'source';
+    if (s.thumbnail) { const img = document.createElement('img'); img.src = s.thumbnail; img.alt = ''; b.appendChild(img); }
+    else { const d = document.createElement('div'); d.className = 'noimg'; b.appendChild(d); }
+    const n = document.createElement('span'); n.textContent = s.name; b.appendChild(n);
+    b.onclick = () => pick(b, { mode: 'screen', source: s });
+    grid.appendChild(b);
+    if (!first) first = [b, { mode: 'screen', source: s }];
+  }
+  if (first) pick(first[0], first[1]); else pick(camBtn, { mode: 'camera' });
+  if (isMac() && sources.length && sources.every(s => !s.thumbnail)) toast('Your Mac may be blocking screen recording for Audio Share — see Share screen for how to allow it.', 'error');
+  openModal('recModal');
+}
+
+function recAddStream(stream) {
+  if (!recording || !recording.ctx) return;
+  const tracks = stream.getAudioTracks();
+  if (!tracks.length || recording.added.has(stream.id)) return;
+  recording.added.add(stream.id);
+  try {
+    const src = recording.ctx.createMediaStreamSource(new MediaStream(tracks));
+    src.connect(recording.mix);
+    recording.sources.push(src);
+  } catch (err) { console.warn('[rec audio]', err); }
+}
+
+function pickRecMime() {
+  const options = [
+    // MP4 with H.264 plays everywhere (QuickTime, Windows, phones); otherwise WebM.
+    ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'mp4'],
+    ['video/mp4;codecs=avc1.4d0028,mp4a.40.2', 'mp4'],
+    ['video/mp4;codecs=avc1,mp4a.40.2', 'mp4'],
+    ['video/mp4;codecs=avc1,opus', 'mp4'],
+    ['video/webm;codecs=vp9,opus', 'webm'],
+    ['video/webm;codecs=vp8,opus', 'webm'],
+    ['video/webm', 'webm'],
+  ];
+  return options.find(([m]) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || ['', 'webm'];
+}
+
+function playHidden(stream) {
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.autoplay = true;
+  v.srcObject = stream;
+  v.play().catch(() => {});
+  return v;
+}
+
+// opts: { mode, source, cam, corner, size, mic, daw, friends }
+async function startRecording(opts) {
+  if (recording) return { ok: false, error: 'already recording' };
+  let screenStream = null, ownScreen = false;
+  try {
+    if (opts.mode === 'screen') {
+      if (S.local.screen && S.local.screenInfo && opts.source && S.local.screenInfo.sourceId === opts.source.id) {
+        screenStream = S.local.screen;
+      } else {
+        await desktop.prepareShare({ mode: 'screen', sourceId: opts.source.id });
+        const pending = navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false });
+        pending.then(st => { if (!screenStream) st.getTracks().forEach(t => t.stop()); }).catch(() => {});
+        screenStream = await withTimeout(pending, 10000, 'screen capture');
+        ownScreen = true;
+      }
+    }
+  } catch (err) {
+    console.warn('[rec screen]', err);
+    return { ok: false, error: isMac() ? 'your Mac blocked screen recording — allow Audio Share in Screen & System Audio Recording, then reopen it' : 'couldn’t capture the screen' };
+  }
+
+  const camStream = S.local.cam && S.local.cam.getVideoTracks().length ? new MediaStream(S.local.cam.getVideoTracks()) : null;
+  const useCam = opts.mode === 'camera' || (opts.cam && camStream);
+  if (opts.mode === 'camera' && !camStream) { if (ownScreen) screenStream.getTracks().forEach(t => t.stop()); return { ok: false, error: 'no camera found' }; }
+
+  const W = 1920, H = 1080;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const g = canvas.getContext('2d');
+  const screenVid = screenStream ? playHidden(screenStream) : null;
+  const camVid = useCam ? playHidden(camStream) : null;
+
+  const fit = (vw, vh, bw, bh, cover) => {
+    const sc = cover ? Math.max(bw / vw, bh / vh) : Math.min(bw / vw, bh / vh);
+    return { w: vw * sc, h: vh * sc };
+  };
+  const draw = () => {
+    g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+    if (screenVid && screenVid.videoWidth) {
+      const f = fit(screenVid.videoWidth, screenVid.videoHeight, W, H, false);
+      g.drawImage(screenVid, (W - f.w) / 2, (H - f.h) / 2, f.w, f.h);
+    }
+    if (camVid && camVid.videoWidth) {
+      if (!screenVid) {
+        const f = fit(camVid.videoWidth, camVid.videoHeight, W, H, true);
+        g.drawImage(camVid, (W - f.w) / 2, (H - f.h) / 2, f.w, f.h);
+      } else {
+        const bw = Math.round(W * (Number(opts.size) || 0.28)), bh = Math.round(bw * 9 / 16);
+        const m = 28;
+        const x = opts.corner && opts.corner.includes('l') ? m : W - bw - m;
+        const y = opts.corner && opts.corner.includes('t') ? m : H - bh - m;
+        const f = fit(camVid.videoWidth, camVid.videoHeight, bw, bh, true);
+        g.save();
+        g.beginPath();
+        if (g.roundRect) g.roundRect(x, y, bw, bh, 18); else g.rect(x, y, bw, bh);
+        g.closePath();
+        g.shadowColor = 'rgba(0,0,0,.5)'; g.shadowBlur = 24;
+        g.fillStyle = '#000'; g.fill();
+        g.shadowBlur = 0;
+        g.clip();
+        // Not mirrored: the recording shows you the way viewers see you (like OBS).
+        g.drawImage(camVid, x + (bw - f.w) / 2, y + (bh - f.h) / 2, f.w, f.h);
+        g.restore();
+        g.save();
+        g.beginPath();
+        if (g.roundRect) g.roundRect(x, y, bw, bh, 18); else g.rect(x, y, bw, bh);
+        g.lineWidth = 4; g.strokeStyle = 'rgba(245,165,36,.9)'; g.stroke();
+        g.restore();
+      }
+    }
+  };
+  draw();
+  const drawTimer = setInterval(draw, 1000 / 30);
+
+  // Sound: mix everything chosen into one stereo track.
+  const ctx = new AudioContext({ sampleRate: 48000 });
+  const mix = ctx.createGain();
+  const dest = ctx.createMediaStreamDestination();
+  dest.channelCount = 2;
+  mix.connect(dest);
+  await ctx.resume().catch(() => {});
+  recording = { ctx, mix, added: new Set(), sources: [], friends: !!opts.friends };
+  if (opts.mic && S.local.cam && S.local.cam.getAudioTracks().length) recAddStream(new MediaStream(S.local.cam.getAudioTracks()));
+  if (opts.daw && S.local.daw) recAddStream(S.local.daw);
+  if (opts.friends) for (const p of S.peers.values()) for (const k of ['cam', 'daw']) if (p.streams[k]) recAddStream(p.streams[k]);
+  recording.dawWanted = !!opts.daw;
+
+  const out = new MediaStream([...canvas.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+  const [mime, ext] = pickRecMime();
+  let rec;
+  try {
+    rec = new MediaRecorder(out, { mimeType: mime || undefined, videoBitsPerSecond: 8000000, audioBitsPerSecond: 256000 });
+  } catch (err) {
+    clearInterval(drawTimer); ctx.close(); recording = null;
+    if (ownScreen) screenStream.getTracks().forEach(t => t.stop());
+    return { ok: false, error: 'recording isn’t supported here (' + err.message + ')' };
+  }
+  const file = await desktop.recOpen(ext);
+  if (!file || !file.ok) {
+    clearInterval(drawTimer); ctx.close(); recording = null;
+    if (ownScreen) screenStream.getTracks().forEach(t => t.stop());
+    return { ok: false, error: (file && file.error) || 'couldn’t create the video file' };
+  }
+  let chain = Promise.resolve();
+  rec.ondataavailable = (e) => {
+    if (!e.data || !e.data.size) return;
+    chain = chain.then(() => e.data.arrayBuffer()).then(buf => desktop.recWrite(new Uint8Array(buf)));
+  };
+  const stopped = new Promise(r => { rec.onstop = r; });
+  rec.start(1000);
+
+  Object.assign(recording, {
+    rec, chain: () => chain, stopped, drawTimer, screenStream, ownScreen, screenVid, camVid,
+    path: file.path, started: Date.now(),
+  });
+  if (screenStream) screenStream.getVideoTracks().forEach(t => t.addEventListener('ended', () => { if (recording && recording.screenStream === screenStream) stopRecording(); }));
+  recording.clock = setInterval(updateRecButton, 500);
+  updateRecButton();
+  return { ok: true, path: file.path };
+}
+
+async function stopRecording() {
+  const r = recording;
+  if (!r || r.stopping) return null;
+  r.stopping = true;
+  clearInterval(r.clock);
+  try { r.rec.stop(); } catch (_) {}
+  await r.stopped;
+  await r.chain();
+  clearInterval(r.drawTimer);
+  r.sources.forEach(s => { try { s.disconnect(); } catch (_) {} });
+  r.ctx.close().catch(() => {});
+  if (r.ownScreen && r.screenStream) r.screenStream.getTracks().forEach(t => t.stop());
+  [r.screenVid, r.camVid].forEach(v => { if (v) { v.pause(); v.srcObject = null; } });
+  const res = await desktop.recClose();
+  recording = null;
+  updateRecButton();
+  if (res && res.ok) {
+    const secs = Math.round((Date.now() - r.started) / 1000);
+    addRecordingMessage(res.path, res.bytes, secs);
+  } else {
+    toast('The recording couldn’t be saved.', 'error');
+  }
+  return res;
+}
+
+function updateRecButton() {
+  const b = $('recBtn');
+  b.classList.toggle('recording', !!recording);
+  let label = 'Record';
+  if (recording) {
+    const s = Math.floor((Date.now() - recording.started) / 1000);
+    label = 'Stop ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+  b.querySelector('span').textContent = label;
+}
+
+function addRecordingMessage(path, bytes, secs) {
+  const wrap = document.createElement('div');
+  wrap.className = 'msg system';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = 'Recording saved (' + Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0') + ', ' + fmtSize(bytes || 0) + '). ';
+  const a = document.createElement('a');
+  a.href = '#'; a.textContent = 'Show file';
+  a.onclick = (e) => { e.preventDefault(); desktop.recShow(path); };
+  bubble.appendChild(a);
+  wrap.appendChild(bubble);
+  $('chatList').appendChild(wrap);
+  scrollChat();
+  toast('Recording saved.');
 }
 
 // ---------------------------------------------------------------- chat
@@ -1542,10 +2054,17 @@ function fileCard(bubble, name, size, statusText) {
   const meta = document.createElement('div'); meta.className = 'fmeta'; meta.textContent = fmtSize(size) + ' · ' + statusText;
   const prog = document.createElement('div'); prog.className = 'progress';
   const bar = document.createElement('div'); prog.appendChild(bar);
-  card.append(n, meta, prog);
+  const actions = document.createElement('div'); actions.className = 'file-actions';
+  const cancel = document.createElement('button');
+  cancel.className = 'btn btn-ghost btn-small'; cancel.textContent = 'Cancel';
+  actions.appendChild(cancel);
+  card.append(n, meta, prog, actions);
   bubble.appendChild(card);
-  return { card, meta, bar, prog };
+  return { card, meta, bar, prog, actions, cancel };
 }
+
+// Files we're sending right now: fid -> { cancelled, declined: Set of peer ids }
+const outgoing = new Map();
 
 // ---------------------------------------------------------------- files: sending
 async function sendFiles(files) {
@@ -1560,32 +2079,52 @@ async function sendFiles(files) {
     const ui = fileCard(bubble, file.name, file.size, 'sending…');
     $('chatList').appendChild(wrap); scrollChat();
 
+    const job = { cancelled: false, declined: new Set() };
+    outgoing.set(fid, job);
+    ui.cancel.onclick = () => {
+      if (job.cancelled) return;
+      job.cancelled = true;
+      ui.cancel.disabled = true;
+      ui.meta.textContent = fmtSize(file.size) + ' · cancelling…';
+    };
     const progress = new Map(targets.map(p => [p.id, 0]));
     const update = () => {
       const avg = [...progress.values()].reduce((a, b) => a + b, 0) / progress.size;
       ui.bar.style.width = (avg * 100).toFixed(1) + '%';
     };
-    Promise.all(targets.map(p => sendFileTo(p, file, fid, (frac) => { progress.set(p.id, frac); update(); })))
+    Promise.all(targets.map(p => sendFileTo(p, file, fid, job, (frac) => { progress.set(p.id, frac); update(); })))
       .then(results => {
+        outgoing.delete(fid);
         const ok = results.filter(Boolean).length;
-        ui.meta.textContent = fmtSize(file.size) + ' · ' + (ok === results.length ? 'sent' : 'sent to ' + ok + ' of ' + results.length);
+        const declined = [...job.declined].map(nameOf);
+        let text;
+        if (job.cancelled) text = ok ? 'cancelled (already sent to ' + ok + ')' : 'cancelled';
+        else if (ok === results.length) text = 'sent';
+        else if (declined.length) text = (ok ? 'sent to ' + ok + ' · ' : '') + declined.join(', ') + ' cancelled it';
+        else text = 'sent to ' + ok + ' of ' + results.length;
+        ui.meta.textContent = fmtSize(file.size) + ' · ' + text;
         ui.prog.remove();
+        ui.actions.remove();
       });
   }
 }
 
-async function sendFileTo(p, file, fid, onProgress) {
+async function sendFileTo(p, file, fid, job, onProgress) {
   const conn = p.conn;
   if (!send(p, { t: 'file-start', fid, name: file.name, size: file.size, mime: file.type || '' })) return false;
   let offset = 0;
+  const stopped = () => job.cancelled || job.declined.has(p.id);
   try {
     while (offset < file.size) {
       if (!conn.open || p.conn !== conn) return false;
+      if (stopped()) { if (!job.declined.has(p.id)) send(p, { t: 'file-cancel', fid }); return false; }
       const dc = conn.dataChannel;
       while ((dc ? dc.bufferedAmount : 0) + (conn.bufferSize || 0) * FILE_CHUNK > FILE_MAX_BUFFER) {
         await sleep(15);
         if (!conn.open) return false;
+        if (stopped()) break;
       }
+      if (stopped()) continue;
       const data = await file.slice(offset, offset + FILE_CHUNK).arrayBuffer();
       conn.send({ t: 'file-chunk', fid, data });
       offset += data.byteLength;
@@ -1607,6 +2146,17 @@ function onFileStart(p, msg) {
   const ui = fileCard(bubble, String(msg.name || 'file'), size, 'receiving…');
   $('chatList').appendChild(wrap); scrollChat();
   S.files.set(msg.fid, { from: p.id, name: String(msg.name || 'file').slice(0, 200), size, mime: String(msg.mime || ''), chunks: [], received: 0, ui, bubble });
+  ui.cancel.onclick = () => {
+    if (!S.files.has(msg.fid)) return;
+    send(p, { t: 'file-reject', fid: msg.fid });
+    failIncoming(msg.fid, 'You cancelled this.');
+  };
+}
+
+// A friend cancelled a file we're sending them.
+function onFileReject(p, msg) {
+  const job = outgoing.get(msg.fid);
+  if (job) job.declined.add(p.id);
 }
 function onFileChunk(p, msg) {
   const f = S.files.get(msg.fid);
@@ -1625,6 +2175,7 @@ function onFileEnd(p, msg) {
   f.chunks = null;
   const url = URL.createObjectURL(blob);
   f.ui.prog.remove();
+  if (f.ui.actions) f.ui.actions.remove();
   f.ui.meta.textContent = fmtSize(blob.size) + ' · received';
   if (/^image\//.test(f.mime) && blob.size < 30 * 1024 * 1024) {
     const img = document.createElement('img'); img.src = url; img.alt = f.name;
@@ -1650,5 +2201,6 @@ function failIncoming(fid, text) {
   S.files.delete(fid);
   f.chunks = null;
   f.ui.prog.remove();
+  if (f.ui.actions) f.ui.actions.remove();
   f.ui.meta.textContent = text;
 }

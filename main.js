@@ -117,11 +117,15 @@ function registerIpc() {
   });
 
   ipcMain.handle('get-sources', async () => {
-    const sources = await desktopCapturer.getSources({
-      types: ['screen', 'window'],
-      thumbnailSize: { width: 320, height: 180 },
-      fetchWindowIcons: false
-    });
+    // Give up after a while if the system never answers (e.g. screen capture blocked).
+    const sources = await Promise.race([
+      desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        thumbnailSize: { width: 320, height: 180 },
+        fetchWindowIcons: false
+      }),
+      new Promise(r => setTimeout(() => r([]), 8000))
+    ]).catch(() => []);
     sourceCache.clear();
     return sources
       .filter(s => !(s.name || '').startsWith('Audio Share'))
@@ -258,6 +262,50 @@ function registerCaptureIpc() {
   ipcMain.handle('daw-capture-stop', () => { stopAppCapture(); return true; });
 }
 
+// ---------------------------------------------------------------- recordings
+// The window streams the recorded video here in pieces; we write it straight to disk.
+let recFile = null;   // { path, fd, bytes }
+
+function recordingsFolder() {
+  const base = process.platform === 'darwin' ? app.getPath('videos') || app.getPath('home') : app.getPath('videos');
+  return path.join(base || app.getPath('documents'), 'Audio Share Recordings');
+}
+
+function registerRecordingIpc() {
+  ipcMain.handle('rec-open', (_e, ext) => {
+    try {
+      if (recFile) { try { fs.closeSync(recFile.fd); } catch (_) {} recFile = null; }
+      const dir = recordingsFolder();
+      fs.mkdirSync(dir, { recursive: true });
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const name = `Audio Share ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}.${pad(d.getSeconds())}.${ext === 'mp4' ? 'mp4' : 'webm'}`;
+      const file = path.join(dir, name);
+      recFile = { path: file, fd: fs.openSync(file, 'w'), bytes: 0 };
+      return { ok: true, path: file };
+    } catch (err) {
+      return { ok: false, error: String(err.message || err) };
+    }
+  });
+  ipcMain.handle('rec-write', (_e, bytes) => {
+    if (!recFile || !bytes) return false;
+    const buf = Buffer.from(bytes.buffer ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) : bytes);
+    fs.writeSync(recFile.fd, buf);
+    recFile.bytes += buf.length;
+    return true;
+  });
+  ipcMain.handle('rec-close', () => {
+    if (!recFile) return { ok: false };
+    const f = recFile; recFile = null;
+    try { fs.closeSync(f.fd); } catch (_) {}
+    return { ok: true, path: f.path, bytes: f.bytes };
+  });
+  ipcMain.handle('rec-show', (_e, p) => {
+    if (typeof p === 'string' && p.startsWith(recordingsFolder())) shell.showItemInFolder(p);
+    return true;
+  });
+}
+
 function buildMenu() {
   // A minimal menu keeps copy/paste and other standard shortcuts working.
   const checkItem = { label: 'Check for Updates…', click: () => updater.check({ silent: false }) };
@@ -288,6 +336,7 @@ app.whenReady().then(() => {
   setupSession();
   registerIpc();
   registerCaptureIpc();
+  registerRecordingIpc();
   buildMenu();
   const first = createWindow();
   if (process.env.AUDIOSHARE_SELFTEST) require('./selftest')(first, createWindow);
@@ -296,6 +345,7 @@ app.whenReady().then(() => {
 });
 
 app.on('will-quit', () => {
+  if (recFile) { try { fs.closeSync(recFile.fd); } catch (_) {} recFile = null; }
   stopAppCapture();
   stopControl();
   globalShortcut.unregisterAll();

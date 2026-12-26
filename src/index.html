@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' https: wss:;">
+        content="default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self' https: wss: ws://127.0.0.1:* http://127.0.0.1:*;">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Audio Share</title>
   <link rel="stylesheet" href="styles.css">
@@ -105,6 +105,10 @@
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
       <span>Share screen</span>
     </button>
+    <button id="recBtn" class="ctl" title="Record your screen and webcam">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" class="rec-dot"/></svg>
+      <span>Record</span>
+    </button>
     <button id="settingsBtn" class="ctl" title="Settings">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>
       <span>Settings</span>
@@ -148,6 +152,17 @@
         <button id="dawRefreshBtn" class="btn btn-secondary btn-small" type="button">Refresh</button>
       </div>
     </div>
+    <div class="field" id="dawPairRow">
+      <span>Channels <small class="muted">(interface loopback is often 3–4)</small></span>
+      <select id="dawPair">
+        <option value="0">1–2</option><option value="1">3–4</option><option value="2">5–6</option><option value="3">7–8</option>
+        <option value="4">9–10</option><option value="5">11–12</option>
+      </select>
+    </div>
+    <div class="find-row">
+      <button id="dawFindBtn" class="btn btn-secondary btn-small" type="button">Find my DAW sound</button>
+      <span id="dawFindStatus" class="muted">Press play in your DAW, then click — it checks every input, including interface loopback.</span>
+    </div>
     <p id="dawNote" class="help-box hidden"></p>
 
     <label class="check" id="dawMonitorRow">
@@ -161,6 +176,7 @@
       <div class="meter"><div id="dawMeterR" class="meter-fill"></div></div>
       <span id="dawChannels" class="muted"></span>
     </div>
+    <div id="dawHeard" class="heard hidden"></div>
 
     <details class="help">
       <summary>Help: getting your DAW’s sound</summary>
@@ -170,6 +186,40 @@
     <div class="modal-actions">
       <button id="dawStopBtn" class="btn btn-danger hidden">Stop sharing</button>
       <button id="dawStartBtn" class="btn btn-primary">Start sharing</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ RECORDING ============ -->
+<div id="recModal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2>Record</h2>
+      <button class="icon-btn modal-close" data-close="recModal" title="Close">✕</button>
+    </div>
+    <p class="muted">Records your screen with your webcam in the corner, like OBS. The video is saved on this computer.</p>
+    <h3 class="section-label">What to record</h3>
+    <div id="recSources" class="source-grid"></div>
+    <div class="rec-options">
+      <label class="check"><input id="recCam" type="checkbox" checked><span>Webcam in the corner</span></label>
+      <label class="field inline"><span>Corner</span>
+        <select id="recCorner">
+          <option value="br">Bottom right</option><option value="bl">Bottom left</option>
+          <option value="tr">Top right</option><option value="tl">Top left</option>
+        </select>
+      </label>
+      <label class="field inline"><span>Webcam size</span>
+        <select id="recSize"><option value="0.2">Small</option><option value="0.28" selected>Medium</option><option value="0.36">Large</option></select>
+      </label>
+    </div>
+    <h3 class="section-label">Sound to record</h3>
+    <div class="rec-options">
+      <label class="check"><input id="recMic" type="checkbox" checked><span>My mic</span></label>
+      <label class="check"><input id="recDaw" type="checkbox" checked><span>My DAW audio (when shared)</span></label>
+      <label class="check"><input id="recFriends" type="checkbox" checked><span>Friends' voices and music</span></label>
+    </div>
+    <div class="modal-actions">
+      <button id="recStartBtn" class="btn btn-danger">Start recording</button>
     </div>
   </div>
 </div>
@@ -188,6 +238,10 @@
     <label class="field">
       <span>Camera</span>
       <select id="camSelect"></select>
+    </label>
+    <label class="field">
+      <span>Play friends' audio through <small class="muted">(using interface loopback? pick an output your loopback doesn't record)</small></span>
+      <select id="outSelect"></select>
     </label>
     <label class="check">
       <input id="voiceCleanup" type="checkbox" checked>

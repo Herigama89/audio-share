@@ -197,3 +197,22 @@ input:focus, select:focus { border-color: var(--accent); }
   .ctl { min-width: 70px; }
   .ctl span { font-size: 11px; }
 }
+
+/* ---------- DAW extras ---------- */
+.find-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.find-row .muted { font-size: 12px; flex: 1; min-width: 200px; }
+.heard { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.heard .ok { color: var(--ok); }
+.heard .bad { color: var(--danger); }
+.heard .wait { color: var(--muted); }
+
+/* ---------- Recording ---------- */
+.rec-options { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; }
+.field.inline { flex-direction: row; align-items: center; gap: 8px; }
+.field.inline select { width: auto; }
+.source.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.ctl .rec-dot { fill: currentColor; stroke: none; }
+.ctl.recording { background: #3a1418; border-color: var(--danger); color: #ff9aa3; }
+.ctl.recording .rec-dot { animation: recPulse 1s ease-in-out infinite; }
+@keyframes recPulse { 50% { opacity: .25; } }
+.file-card .file-actions { display: flex; gap: 6px; flex-wrap: wrap; }

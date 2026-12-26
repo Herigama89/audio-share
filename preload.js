@@ -18,5 +18,9 @@ contextBridge.exposeInMainWorld('audioShareNative', {
   dawCaptureStart: (pids) => ipcRenderer.invoke('daw-capture-start', pids),
   dawCaptureStop: () => ipcRenderer.invoke('daw-capture-stop'),
   onDawPcm: (fn) => ipcRenderer.on('daw-pcm', (_e, data) => fn(data)),
-  onDawCaptureEnded: (fn) => ipcRenderer.on('daw-capture-ended', (_e, msg) => fn(msg))
+  onDawCaptureEnded: (fn) => ipcRenderer.on('daw-capture-ended', (_e, msg) => fn(msg)),
+  recOpen: (ext) => ipcRenderer.invoke('rec-open', ext),
+  recWrite: (bytes) => ipcRenderer.invoke('rec-write', bytes),
+  recClose: () => ipcRenderer.invoke('rec-close'),
+  recShow: (p) => ipcRenderer.invoke('rec-show', p)
 });
