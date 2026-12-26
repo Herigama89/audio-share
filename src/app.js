@@ -1766,7 +1766,14 @@ async function openRecModal() {
   };
   const camBtn = document.createElement('button');
   camBtn.className = 'source';
-  const camBox = document.createElement('div'); camBox.className = 'noimg';
+  let camBox;
+  if (S.local.cam && S.local.cam.getVideoTracks().length) {
+    camBox = document.createElement('video');
+    camBox.muted = true; camBox.autoplay = true; camBox.playsInline = true;
+    camBox.srcObject = new MediaStream(S.local.cam.getVideoTracks());
+  } else {
+    camBox = document.createElement('div'); camBox.className = 'noimg';
+  }
   const camLabel = document.createElement('span'); camLabel.textContent = 'Just my webcam';
   camBtn.append(camBox, camLabel);
   camBtn.onclick = () => pick(camBtn, { mode: 'camera' });

@@ -98,7 +98,8 @@ input:focus, select:focus { border-color: var(--accent); }
 .featured:empty { display: none; }
 .featured > .tile { flex: 1; }
 .gallery { flex: 1; display: grid; gap: 12px; min-width: 0; min-height: 0; overflow: auto;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); grid-auto-rows: minmax(180px, 1fr); align-content: center; }
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); grid-auto-rows: auto; align-content: center; }
+.gallery > .tile { aspect-ratio: 16 / 9; }
 .stage.presenting .gallery { flex: 0 0 230px; grid-template-columns: 1fr; grid-auto-rows: 130px; align-content: start; }
 
 /* ---------- Tiles ---------- */
@@ -170,7 +171,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .source-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
 .source { background: var(--bg-3); border: 1px solid var(--line); border-radius: 10px; padding: 8px; cursor: pointer; text-align: left; display: flex; flex-direction: column; gap: 6px; }
 .source:hover { border-color: var(--accent); }
-.source img, .source .noimg { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; border-radius: 6px; }
+.source img, .source .noimg, .source video { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; border-radius: 6px; }
 .source span { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; line-height: 1.4; }
 .check input { margin-top: 3px; accent-color: var(--accent); }
@@ -216,3 +217,4 @@ input:focus, select:focus { border-color: var(--accent); }
 .ctl.recording .rec-dot { animation: recPulse 1s ease-in-out infinite; }
 @keyframes recPulse { 50% { opacity: .25; } }
 .file-card .file-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.source video { object-fit: cover; transform: scaleX(-1); }
