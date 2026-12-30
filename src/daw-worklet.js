@@ -10,8 +10,8 @@ window.DAW_WORKLET_SRC = '(' + function () {
       this.L = new Float32Array(this.size);
       this.R = new Float32Array(this.size);
       this.r = 0; this.w = 0; this.count = 0;
-      this.target = Math.round(sampleRate * 0.06);
-      this.max = Math.round(sampleRate * 0.25);
+      this.target = Math.round(sampleRate * 0.12);   // ~120 ms cushion against hiccups
+      this.max = Math.round(sampleRate * 0.5);
       this.playing = false;
       this.port.onmessage = (e) => {
         const d = e.data;

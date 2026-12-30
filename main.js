@@ -174,6 +174,17 @@ function registerIpc() {
     return true;
   });
 
+  // Clears macOS's remembered (possibly stale) screen-recording decision for this
+  // app, then restarts so the next Share screen asks again.
+  ipcMain.handle('reset-screen-permission', () => new Promise((resolve) => {
+    if (process.platform !== 'darwin') return resolve(false);
+    execFile('/usr/bin/tccutil', ['reset', 'ScreenCapture', 'com.audioshare.app'], () => {
+      app.relaunch();
+      app.exit(0);
+      resolve(true);
+    });
+  }));
+
   ipcMain.handle('open-external', (_e, url) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return true;

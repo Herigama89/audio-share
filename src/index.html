@@ -159,6 +159,23 @@
         <option value="4">9–10</option><option value="5">11–12</option>
       </select>
     </div>
+    <div class="rec-options" id="dawRateRow">
+      <label class="field inline"><span>Sample rate</span>
+        <select id="dawRate">
+          <option value="0">Match my interface</option>
+          <option value="44100">44.1 kHz</option><option value="48000">48 kHz</option>
+          <option value="88200">88.2 kHz</option><option value="96000">96 kHz</option>
+        </select>
+      </label>
+      <label class="field inline"><span>Quality</span>
+        <select id="dawKbps">
+          <option value="510000">Studio (510 kbps)</option>
+          <option value="320000">High (320 kbps)</option>
+          <option value="192000">Safe for slow internet (192 kbps)</option>
+        </select>
+      </label>
+    </div>
+    <p id="dawRateInfo" class="muted small-note"></p>
     <div class="find-row">
       <button id="dawFindBtn" class="btn btn-secondary btn-small" type="button">Find my DAW sound</button>
       <span id="dawFindStatus" class="muted">Press play in your DAW, then click — it checks every input, including interface loopback.</span>

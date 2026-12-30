@@ -22,5 +22,6 @@ contextBridge.exposeInMainWorld('audioShareNative', {
   recOpen: (ext) => ipcRenderer.invoke('rec-open', ext),
   recWrite: (bytes) => ipcRenderer.invoke('rec-write', bytes),
   recClose: () => ipcRenderer.invoke('rec-close'),
-  recShow: (p) => ipcRenderer.invoke('rec-show', p)
+  recShow: (p) => ipcRenderer.invoke('rec-show', p),
+  resetScreenPermission: () => ipcRenderer.invoke('reset-screen-permission')
 });

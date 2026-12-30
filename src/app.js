@@ -16,6 +16,7 @@ const FILE_CHUNK = 15000;                 // stays under PeerJS's own chunking s
 const FILE_MAX_BUFFER = 4 * 1024 * 1024;  // back-pressure threshold
 const FILE_WARN_SIZE = 2 * 1024 * 1024 * 1024;
 const LOOPBACK_ID = '__loopback__';
+const MUSIC_FILE_RATE = 1.5 * 1024 * 1024;   // bytes/second for files while DAW audio is playing
 
 // ---------------------------------------------------------------- state
 const S = {
@@ -39,7 +40,7 @@ const S = {
 };
 
 function loadSettings() {
-  const d = { micId: '', camId: '', outId: '', voiceCleanup: true, dawSource: '', dawPair: 0, dawMonitor: false, turnUrl: '', turnUser: '', turnPass: '' };
+  const d = { micId: '', camId: '', outId: '', voiceCleanup: true, dawSource: '', dawPair: 0, dawRate: 0, dawKbps: 510000, dawMonitor: false, turnUrl: '', turnUser: '', turnPass: '' };
   try { return Object.assign(d, JSON.parse(localStorage.getItem('as-settings') || '{}')); } catch (_) { return d; }
 }
 function saveSettings() {
@@ -107,7 +108,7 @@ function musicSdp(sdp) {
   if (!m) return sdp;
   const pt = m[1];
   const re = new RegExp('a=fmtp:' + pt + ' ([^\\r\\n]*)');
-  const want = { stereo: '1', 'sprop-stereo': '1', maxaveragebitrate: '510000', maxplaybackrate: '48000', cbr: '0', useinbandfec: '1', usedtx: '0' };
+  const want = { stereo: '1', 'sprop-stereo': '1', maxaveragebitrate: String(S.settings.dawKbps || 510000), maxplaybackrate: '48000', cbr: '0', useinbandfec: '1', usedtx: '0' };
   if (re.test(sdp)) {
     return sdp.replace(re, (_all, params) => {
       const map = {};
@@ -527,7 +528,7 @@ function tuneMusicSender(call) {
       if (!s.track || s.track.kind !== 'audio') continue;
       const params = s.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-      params.encodings[0].maxBitrate = 510000;
+      params.encodings[0].maxBitrate = S.settings.dawKbps || 510000;
       params.encodings[0].priority = 'high';
       params.encodings[0].networkPriority = 'high';
       await s.setParameters(params);
@@ -547,6 +548,18 @@ function tuneScreenSender(call) {
   });
 }
 
+// Music matters more than a few milliseconds: give the receiver a bigger buffer so
+// uneven internet doesn't turn into clicks and crackles.
+function smoothMusicReceiver(call) {
+  const pc = call.peerConnection;
+  if (!pc) return;
+  for (const r of pc.getReceivers()) {
+    if (!r.track || r.track.kind !== 'audio') continue;
+    try { r.jitterBufferTarget = 200; } catch (_) {}
+    try { r.playoutDelayHint = 0.2; } catch (_) {}
+  }
+}
+
 function onIncomingCall(call) {
   const kind = (call.metadata && call.metadata.kind) || 'cam';
   if (!['cam', 'screen', 'daw'].includes(kind)) { try { call.close(); } catch (_) {} return; }
@@ -554,7 +567,11 @@ function onIncomingCall(call) {
   if (p.in[kind] && p.in[kind] !== call) { try { p.in[kind].close(); } catch (_) {} }
   p.in[kind] = call;
   call.answer(undefined, kind === 'daw' ? { sdpTransform: musicSdp } : {});
-  call.on('stream', (stream) => { if (p.in[kind] === call) attachRemote(p, kind, stream); });
+  call.on('stream', (stream) => {
+    if (p.in[kind] !== call) return;
+    if (kind === 'daw') smoothMusicReceiver(call);
+    attachRemote(p, kind, stream);
+  });
   call.on('close', () => { if (p.in[kind] === call) { delete p.in[kind]; detachRemote(p, kind); } });
   call.on('error', e => console.warn('[incoming call error]', kind, e));
   // Drop calls from someone who never actually joins the room.
@@ -823,6 +840,10 @@ function wireRoomUi() {
   $('dawStartBtn').onclick = () => startDawShare();
   $('dawRefreshBtn').onclick = () => openDawModal();
   $('dawFindBtn').onclick = () => findDawSound();
+  $('dawKbps').onchange = () => {
+    S.settings.dawKbps = Number($('dawKbps').value) || 510000; saveSettings();
+    applyMusicBitrate();
+  };
   $('dawStopBtn').onclick = () => { stopDawShare(); };
   $('dawMonitor').onchange = () => {
     S.settings.dawMonitor = $('dawMonitor').checked; saveSettings();
@@ -833,6 +854,7 @@ function wireRoomUi() {
     const isDevice = v !== LOOPBACK_ID && !v.startsWith(APP_PREFIX);
     $('dawMonitorRow').classList.toggle('hidden', !isDevice);
     $('dawPairRow').classList.toggle('hidden', !isDevice);
+    $('dawRate').closest('label').classList.toggle('hidden', !isDevice);
   };
 
   // Settings
@@ -997,11 +1019,20 @@ async function openScreenPicker() {
 function showMacScreenHelp(help) {
   help.textContent = '';
   const p = document.createElement('div');
-  p.textContent = 'Your Mac needs to allow Audio Share to record the screen: System Settings → Privacy & Security → Screen & System Audio Recording → turn on Audio Share. Then quit and reopen Audio Share.';
+  p.textContent = 'Your Mac is blocking screen recording for Audio Share. If the switch in System Settings is already on, macOS is remembering an older copy of the app: click “Reset screen permission” — Audio Share restarts, then click Share screen and allow it when macOS asks (and once more quit and reopen if it tells you to).';
+  const row = document.createElement('div');
+  row.style.display = 'flex'; row.style.gap = '8px'; row.style.flexWrap = 'wrap';
+  const reset = document.createElement('button');
+  reset.className = 'btn btn-primary btn-small'; reset.textContent = 'Reset screen permission';
+  reset.onclick = async () => {
+    if (S.joined && !(await confirmBox('Restart Audio Share?', 'This resets the screen permission and restarts the app, so you’ll leave the call for a moment. Rejoin with the same code.', 'Reset and restart'))) return;
+    desktop.resetScreenPermission();
+  };
   const b = document.createElement('button');
   b.className = 'btn btn-secondary btn-small'; b.textContent = 'Open Screen Recording settings';
   b.onclick = () => desktop.openPrivacySettings('screen');
-  help.append(p, b);
+  row.append(reset, b);
+  help.append(p, row);
   help.classList.remove('hidden');
 }
 
@@ -1058,7 +1089,9 @@ async function startScreenShare(source) {
   } catch (err) {
     console.warn('[screen share]', err);
     if (isMac()) {
-      toast('Screen sharing was blocked. Allow Audio Share in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.', 'error');
+      showMacScreenHelp($('screenHelp'));
+      openModal('screenModal');
+      toast('Your Mac blocked screen sharing — see the fix in the Share screen window.', 'error');
     } else {
       toast('Couldn’t start screen sharing.', 'error');
     }
@@ -1320,6 +1353,9 @@ async function openDawModal(noDawFound) {
 
   $('dawMonitor').checked = !!S.settings.dawMonitor;
   $('dawPair').value = String(S.settings.dawPair || 0);
+  $('dawRate').value = String(S.settings.dawRate || 0);
+  $('dawKbps').value = String(S.settings.dawKbps || 510000);
+  if (!S.local.daw) $('dawRateInfo').textContent = '';
   $('dawFindStatus').textContent = 'Press play in your DAW, then click — it checks every input, including interface loopback.';
   select.onchange();
   updateDawHeardUi();
@@ -1359,7 +1395,7 @@ function sourceFromSelect() {
   }
   if (v === LOOPBACK_ID) return { kind: 'loopback' };
   const opt = $('dawSource').selectedOptions[0];
-  return { kind: 'device', deviceId: v, pair: Number($('dawPair').value) || 0, label: opt ? opt.textContent : 'Audio input' };
+  return { kind: 'device', deviceId: v, pair: Number($('dawPair').value) || 0, rate: Number($('dawRate').value) || 0, label: opt ? opt.textContent : 'Audio input' };
 }
 
 // Used by the automatic self-test: plays a test tone through the same path as app capture.
@@ -1445,7 +1481,7 @@ async function startDawShare(source) {
       if (!s.getAudioTracks().length) throw new Error('no computer sound');
       stream = new MediaStream(s.getAudioTracks());
     } else {
-      const dev = await openDeviceStream(source.deviceId, source.pair);
+      const dev = await openDeviceStream(source.deviceId, source.pair, source.rate);
       stream = dev.stream;
       S.local.dawExtra = dev;
     }
@@ -1460,7 +1496,7 @@ async function startDawShare(source) {
   try { track.contentHint = 'music'; } catch (_) {}
 
   S.settings.dawSource = choice;
-  if (source.kind === 'device') S.settings.dawPair = source.pair || 0;
+  if (source.kind === 'device') { S.settings.dawPair = source.pair || 0; S.settings.dawRate = source.rate || 0; }
   saveSettings();
   S.local.dawRaw = stream;
   S.local.daw = stream;
@@ -1472,7 +1508,8 @@ async function startDawShare(source) {
 
   $('dawChannels').textContent = source.kind === 'app'
     ? 'Stereo · ' + Math.round((appCapture ? appCapture.ctx.sampleRate : 48000) / 1000 * 10) / 10 + ' kHz · up to 510 kbps · ' + source.app.name
-    : 'Stereo · up to 510 kbps · ' + S.local.dawLabel;
+    : 'Stereo · ' + (S.local.dawExtra && S.local.dawExtra.rate ? (S.local.dawExtra.rate / 1000) + ' kHz · ' : '') + Math.round((S.settings.dawKbps || 510000) / 1000) + ' kbps · ' + S.local.dawLabel;
+  showRateInfo(source);
   startDawMeter(stream);
   watchDawSilence(source.kind);
   $('dawNote').classList.add('hidden');
@@ -1562,15 +1599,20 @@ function stopDawMeter() {
 // pick the pair the user wants.
 const LOOPBACK_NAMES = /loopback|blackhole|vb-?audio|cable output|voicemeeter|soundflower|presonus|studio ?(24|26|68|1810|1824)|ssl ?\d|revelator|quantum|universal control/i;
 
-async function openDeviceRaw(deviceId) {
-  return navigator.mediaDevices.getUserMedia({
-    audio: {
-      deviceId: deviceId ? { exact: deviceId } : undefined,
-      echoCancellation: false, noiseSuppression: false, autoGainControl: false,
-      channelCount: { ideal: 8 }, sampleRate: { ideal: 48000 }, sampleSize: { ideal: 24 },
-      latency: { ideal: 0.01 },
-    },
-  });
+async function openDeviceRaw(deviceId, rate) {
+  const audio = {
+    deviceId: deviceId ? { exact: deviceId } : undefined,
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+    channelCount: { ideal: 8 }, sampleSize: { ideal: 24 },
+    latency: { ideal: 0.02 },
+  };
+  if (rate) audio.sampleRate = { ideal: rate };
+  return navigator.mediaDevices.getUserMedia({ audio });
+}
+
+function rawSampleRate(raw) {
+  const t = raw.getAudioTracks()[0];
+  return (t && t.getSettings().sampleRate) || 0;
 }
 
 function rawChannelCount(raw) {
@@ -1579,16 +1621,21 @@ function rawChannelCount(raw) {
 }
 
 // Returns { stream, raw, ctx, channels }. stream is stereo, from channels pair*2+1 and pair*2+2.
-async function openDeviceStream(deviceId, pair) {
-  const raw = await openDeviceRaw(deviceId);
+async function openDeviceStream(deviceId, pair, rate) {
+  const raw = await openDeviceRaw(deviceId, rate);
   const channels = rawChannelCount(raw);
+  const actualRate = rawSampleRate(raw);
   pair = Number(pair) || 0;
   if (pair * 2 >= channels) {
     raw.getTracks().forEach(t => t.stop());
     throw new Error('this input only has ' + channels + ' channel' + (channels === 1 ? '' : 's') + ' — pick channels 1–2');
   }
-  if (pair === 0 && channels <= 2) return { stream: raw, raw, ctx: null, channels };
-  const ctx = new AudioContext({ latencyHint: 'interactive' });
+  if (pair === 0 && channels <= 2) return { stream: raw, raw, ctx: null, channels, rate: actualRate };
+  // Run the channel picker at the input's own rate with roomy buffers, so nothing gets
+  // converted or squeezed (both cause crackles).
+  let ctx;
+  try { ctx = new AudioContext({ latencyHint: 'playback', sampleRate: actualRate || rate || undefined }); }
+  catch (_) { ctx = new AudioContext({ latencyHint: 'playback' }); }
   const src = ctx.createMediaStreamSource(raw);
   const split = ctx.createChannelSplitter(Math.max(channels, 2));
   const merge = ctx.createChannelMerger(2);
@@ -1599,7 +1646,7 @@ async function openDeviceStream(deviceId, pair) {
   dest.channelCount = 2;
   merge.connect(dest);
   await ctx.resume().catch(() => {});
-  return { stream: dest.stream, raw, ctx, channels };
+  return { stream: dest.stream, raw, ctx, channels, rate: actualRate };
 }
 
 // Listens to every audio input for a moment and finds where the music is.
@@ -1674,12 +1721,75 @@ function startDawListenReport(p, stream) {
     const timer = setInterval(() => {
       an.getFloatTimeDomainData(buf);
       for (const v of buf) peak = Math.max(peak, Math.abs(v));
-      if (++ticks >= 5) { send(p, { t: 'daw-heard', peak: Math.round(peak * 1000) / 1000 }); peak = 0; ticks = 0; }
+      if (++ticks >= 5) {
+        const level = Math.round(peak * 1000) / 1000;
+        peak = 0; ticks = 0;
+        musicStats(p).then(st => send(p, { t: 'daw-heard', peak: level, drop: st.drop, loss: st.loss }));
+      }
     }, 200);
     dawListenMeters.set(p.id, { timer, src });
   } catch (_) {}
 }
+// How much of the music had to be patched over (heard as crackles) in the last second.
+async function musicStats(p) {
+  const call = p.in.daw;
+  const pc = call && call.peerConnection;
+  const out = { drop: 0, loss: 0 };
+  if (!pc) return out;
+  try {
+    const stats = await pc.getStats();
+    stats.forEach(r => {
+      if (r.type !== 'inbound-rtp' || r.kind !== 'audio') return;
+      const prev = p._musicPrev;
+      p._musicPrev = { samples: r.totalSamplesReceived || 0, concealed: r.concealedSamples || 0, silent: r.silentConcealedSamples || 0, recv: r.packetsReceived || 0, lost: r.packetsLost || 0 };
+      if (!prev) return;   // first look: nothing to compare with yet
+      const dSamples = (r.totalSamplesReceived || 0) - (prev.samples || 0);
+      const dConcealed = (r.concealedSamples || 0) - (r.silentConcealedSamples || 0) - ((prev.concealed || 0) - (prev.silent || 0));
+      const dRecv = (r.packetsReceived || 0) - (prev.recv || 0);
+      const dLost = (r.packetsLost || 0) - (prev.lost || 0);
+      if (dSamples > 0) out.drop = Math.max(0, Math.round(dConcealed / dSamples * 1000) / 10);
+      if (dRecv + dLost > 0) out.loss = Math.max(0, Math.round(dLost / (dRecv + dLost) * 1000) / 10);
+    });
+  } catch (_) {}
+  return out;
+}
+
+// Apply a new quality setting to music that's already being sent.
+function applyMusicBitrate() {
+  for (const p of S.peers.values()) {
+    const pc = p.out.daw && p.out.daw.peerConnection;
+    if (!pc) continue;
+    for (const snd of pc.getSenders()) {
+      if (!snd.track || snd.track.kind !== 'audio') continue;
+      const params = snd.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = S.settings.dawKbps || 510000;
+      snd.setParameters(params).catch(() => {});
+    }
+  }
+  if (S.local.daw) $('dawChannels').textContent = $('dawChannels').textContent.replace(/\d+ kbps/, Math.round((S.settings.dawKbps || 510000) / 1000) + ' kbps');
+}
+
+// Tell the user what rate their input really runs at, and warn about mismatches.
+function showRateInfo(source) {
+  const el = $('dawRateInfo');
+  el.classList.remove('warn');
+  el.textContent = '';
+  if (!source || source.kind !== 'device' || !S.local.dawExtra) return;
+  const actual = S.local.dawExtra.rate;
+  if (!actual) return;
+  const kHz = (r) => (r / 1000).toString().replace(/\.0$/, '') + ' kHz';
+  if (source.rate && source.rate !== actual) {
+    el.textContent = 'Your interface is running at ' + kHz(actual) + ', not ' + kHz(source.rate) + '. Audio Share can’t change that — set the rate in your interface’s software (Universal Control / SSL 360°) or your DAW, or choose “Match my interface”.';
+    el.classList.add('warn');
+  } else {
+    el.textContent = 'Your input runs at ' + kHz(actual) + '. If you hear crackles, make sure your DAW and interface are set to this same rate.';
+  }
+}
+
 function stopDawListenReport(id) {
+  const peer = S.peers.get(id);
+  if (peer) delete peer._musicPrev;
   const m = dawListenMeters.get(id);
   if (!m) return;
   clearInterval(m.timer);
@@ -1688,7 +1798,7 @@ function stopDawListenReport(id) {
 }
 
 function onDawHeard(p, msg) {
-  p.dawHeard = { peak: Number(msg.peak) || 0, at: Date.now() };
+  p.dawHeard = { peak: Number(msg.peak) || 0, drop: Number(msg.drop) || 0, loss: Number(msg.loss) || 0, at: Date.now() };
   updateDawHeardUi();
 }
 
@@ -1706,7 +1816,16 @@ function updateDawHeardUi() {
     const d = document.createElement('div');
     const h = p.dawHeard;
     if (!h || Date.now() - h.at > 4000) { d.className = 'wait'; d.textContent = '… ' + p.name + ': connecting to your music'; }
-    else if (h.peak > 0.002) { d.className = 'ok'; d.textContent = '✓ ' + p.name + ' is hearing your music'; }
+    else if (h.peak > 0.002) {
+      d.className = 'ok';
+      let t = '✓ ' + p.name + ' is hearing your music';
+      if (h.drop >= 0.5) {
+        d.className = 'bad';
+        t += ' — but with dropouts (' + h.drop.toFixed(1) + '% of the sound had to be patched' + (h.loss >= 0.5 ? ', ' + h.loss.toFixed(1) + '% lost on the internet' : '') + '). ' +
+          (h.loss >= 0.5 ? 'Your internet is dropping some of it: try Quality “Safe”, or plug into ethernet.' : 'A computer is struggling to keep up: make sure your DAW and interface use the same sample rate, and close heavy apps.');
+      }
+      d.textContent = t;
+    }
     else { d.className = 'bad'; d.textContent = '✕ ' + p.name + ' is getting silence — check the level meter above'; }
     box.appendChild(d);
   }
@@ -2070,6 +2189,12 @@ function fileCard(bubble, name, size, statusText) {
   return { card, meta, bar, prog, actions, cancel };
 }
 
+function musicActive() {
+  if (S.local.daw) return true;
+  for (const p of S.peers.values()) if (p.streams.daw) return true;
+  return false;
+}
+
 // Files we're sending right now: fid -> { cancelled, declined: Set of peer ids }
 const outgoing = new Map();
 
@@ -2132,6 +2257,8 @@ async function sendFileTo(p, file, fid, job, onProgress) {
         if (stopped()) break;
       }
       if (stopped()) continue;
+      // While music is playing, send files gently so they don't crowd out the audio.
+      if (musicActive()) await sleep(FILE_CHUNK / MUSIC_FILE_RATE * 1000);
       const data = await file.slice(offset, offset + FILE_CHUNK).arrayBuffer();
       conn.send({ t: 'file-chunk', fid, data });
       offset += data.byteLength;

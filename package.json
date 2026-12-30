@@ -43,7 +43,7 @@
     ],
     "mac": {
       "category": "public.app-category.music",
-      "identity": "-",
+      "identity": "Audio Share Self-Signed",
       "hardenedRuntime": false,
       "target": [
         {

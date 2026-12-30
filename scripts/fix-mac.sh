@@ -37,9 +37,14 @@ else
   sudo xattr -cr "$APP"
   sudo chmod -R u+rwX,go+rX "$APP"
   sudo chmod +x "$APP/Contents/MacOS/"* "$APP/Contents/Frameworks/"*.app/Contents/MacOS/* 2>/dev/null
-  echo "== Re-signing the app on this Mac"
-  sudo codesign --force --deep --sign - "$APP" 2>&1 | tail -1
-  codesign --verify --deep "$APP" 2>/dev/null && echo "   Signature OK" || echo "   !! Signature check failed - send me this output"
+  # Don't re-sign a good copy: macOS ties permissions to the signature, and
+  # re-signing makes it forget them. Only repair a copy that got damaged.
+  if codesign --verify --deep "$APP" 2>/dev/null; then
+    echo "== Signature OK (kept, so macOS remembers your permissions)"
+  else
+    echo "== Signature damaged - repairing (you'll need to allow permissions again)"
+    sudo codesign --force --deep --sign - "$APP" 2>&1 | tail -1
+  fi
   echo "== Resetting permissions"
   for s in Camera Microphone ScreenCapture AudioCapture Accessibility; do tccutil reset "$s" "$ID" >/dev/null 2>&1; done
   echo "== Opening Audio Share"

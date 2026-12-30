@@ -218,3 +218,6 @@ input:focus, select:focus { border-color: var(--accent); }
 @keyframes recPulse { 50% { opacity: .25; } }
 .file-card .file-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .source video { object-fit: cover; transform: scaleX(-1); }
+.small-note { font-size: 12px; margin: -6px 0 0 !important; }
+.small-note:empty { display: none; }
+.small-note.warn { color: var(--accent-2); }

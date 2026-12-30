@@ -66,7 +66,8 @@ module.exports = async function selftest(first, createWindow) {
 
     const both = await waitFor(a, 'document.getElementById("peopleCount").textContent.startsWith("2")', 20000);
     check('Alice sees 2 people', both);
-    check('Bob sees Alice’s name', await waitFor(b, '[...S.peers.values()].every(p => p.name === "Alice") && document.getElementById("chatList").textContent.includes("Alice joined")', 10000));
+    check('Bob sees Alice’s name', await waitFor(b, '[...S.peers.values()].every(p => p.name === "Alice") && document.getElementById("chatList").textContent.includes("Alice joined")', 10000),
+      await js(b, 'JSON.stringify([...S.peers.values()].map(p => p.name)) + " | " + document.getElementById("chatList").textContent'));
 
     await js(b, 'document.getElementById("chatInput").value = "hello from bob"; document.getElementById("chatForm").requestSubmit();');
     check('chat delivered', await waitFor(a, 'document.getElementById("chatList").textContent.includes("hello from bob")', 10000));
@@ -83,6 +84,21 @@ module.exports = async function selftest(first, createWindow) {
     check('Alice receives Bob’s DAW audio', await waitFor(a, '(() => { const p = [...S.peers.values()][0]; return !!(p && p.streams.daw); })()', 15000));
     check('Bob is told Alice hears the music', await waitFor(b, 'document.getElementById("dawHeard").textContent.includes("is hearing")', 20000),
       await js(b, 'document.getElementById("dawHeard").textContent'));
+    const jb = await js(a, '(() => { const p = [...S.peers.values()][0]; const pc = p.in.daw && p.in.daw.peerConnection; return pc ? pc.getReceivers().filter(r => r.track && r.track.kind === "audio").map(r => r.jitterBufferTarget) : null; })()');
+    check('music gets a bigger playback buffer', Array.isArray(jb) && jb.length && jb.every(v => v === 200), JSON.stringify(jb));
+    await sleep(4000);
+    const drop = await js(b, '[...S.peers.values()][0].dawHeard');
+    check('music arrives without dropouts on a clean connection', drop && drop.drop < 1, JSON.stringify(drop));
+    check('listener reports dropouts to the sharer', await waitFor(b, '(() => { const p = [...S.peers.values()][0]; return p && p.dawHeard && typeof p.dawHeard.drop === "number"; })()', 8000),
+      await js(b, 'JSON.stringify([...S.peers.values()][0].dawHeard)'));
+    const rt = await js(b, 'openDeviceStream("", 0, 48000).then(d => { const r = d.rate; d.raw.getTracks().forEach(t => t.stop()); if (d.ctx) d.ctx.close(); return r; }).catch(e => "err " + e.message)');
+    check('the input’s real sample rate is detected', typeof rt === 'number' && rt > 0, String(rt));
+    const warn = await js(b, `(() => { const keep = S.local.dawExtra; S.local.dawExtra = { rate: ${JSON.stringify(rt)} === 48000 ? 44100 : ${JSON.stringify(rt)} }; showRateInfo({ kind: 'device', rate: 48000 }); const t = document.getElementById('dawRateInfo').textContent; S.local.dawExtra = keep; return t; })()`);
+    check('a sample-rate mismatch is explained', /can’t change that/.test(warn), warn);
+    await js(b, 'document.getElementById("dawKbps").value = "192000"; document.getElementById("dawKbps").onchange()');
+    await sleep(500);
+    const br = await js(b, '(() => { const p = [...S.peers.values()][0]; const pc = p.out.daw.peerConnection; return pc.getSenders().filter(x => x.track && x.track.kind === "audio").map(x => x.getParameters().encodings[0].maxBitrate); })()');
+    check('quality setting changes the live bitrate', JSON.stringify(br) === '[192000]', JSON.stringify(br));
     const pairMsg = await js(b, 'openDeviceStream("", 5).then(d => { d.raw.getTracks().forEach(t => t.stop()); return "opened"; }).catch(e => e.message)');
     check('asking for channels an input doesn’t have gives a clear message', /only has/.test(pairMsg), pairMsg);
 
